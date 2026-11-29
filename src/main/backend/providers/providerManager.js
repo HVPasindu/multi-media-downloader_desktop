@@ -1,10 +1,6 @@
-export const PLATFORM_DOMAINS = {
-  youtube: ['youtube.com', 'youtu.be'],
-  facebook: ['facebook.com', 'fb.watch'],
-  instagram: ['instagram.com'],
-  tiktok: ['tiktok.com'],
-  twitter: ['twitter.com', 'x.com']
-}
+import { platformRegistry } from './platformRegistry/platformRegistry.js'
+
+export const PLATFORM_DOMAINS = platformRegistry.legacyDomains
 
 export function detectPlatform(sourceUrl) {
   // Check whether URL is a valid string
@@ -25,16 +21,5 @@ export function detectPlatform(sourceUrl) {
     return null
   }
 
-  const hostname = parsedUrl.hostname.toLowerCase()
-
-  // Find matching platform
-  for (const [platform, domains] of Object.entries(PLATFORM_DOMAINS)) {
-    const matched = domains.some((domain) => hostname === domain || hostname.endsWith(`.${domain}`))
-
-    if (matched) {
-      return platform
-    }
-  }
-
-  return null
+  return platformRegistry.matchHostname(parsedUrl.hostname.toLowerCase())
 }
