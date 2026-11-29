@@ -480,7 +480,11 @@ components:
               example: dQw4w9WgXcQ
             platform:
               type: string
-              enum: [youtube, facebook, instagram, tiktok, twitter]
+              minLength: 1
+              maxLength: 50
+              pattern: '^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$'
+              example: youtube
+              description: Stable ID of the registry-enabled provider identified from the URL.
             sourceUrl:
               type: string
             title:

@@ -1,3 +1,5 @@
+import { CANDIDATE_PLATFORMS } from './candidatePlatforms.js'
+
 export const PLATFORM_DEFINITIONS = [
   {
     id: 'youtube',
@@ -41,5 +43,6 @@ export const PLATFORM_DEFINITIONS = [
     aliases: ['x.com'],
     enabled: true,
     productStatus: 'EXISTING_SUPPORTED'
-  }
+  },
+  ...CANDIDATE_PLATFORMS
 ]

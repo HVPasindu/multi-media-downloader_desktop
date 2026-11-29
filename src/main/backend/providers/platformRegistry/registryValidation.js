@@ -1,3 +1,5 @@
+import { normalizeCandidateMetadata } from './candidateMetadata.js'
+
 const PLATFORM_ID = /^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$/
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 const LOCAL_DOMAIN_ROOTS = ['localhost', 'local', 'internal', 'lan', 'home', 'localdomain', 'home.arpa']
@@ -14,6 +16,10 @@ const PRODUCT_STATUSES = new Set([
 
 function invalidDefinition(index, field, reason) {
   return new TypeError(`Platform definition ${index + 1}: ${field} ${reason}`)
+}
+
+export function isStablePlatformId(id) {
+  return typeof id === 'string' && id.length <= 50 && PLATFORM_ID.test(id)
 }
 
 function isDomainName(domain) {
@@ -63,7 +69,7 @@ export function normalizePlatformDefinitions(definitions) {
       enabled = false,
       productStatus
     } = definition
-    if (typeof id !== 'string' || id.length > 50 || !PLATFORM_ID.test(id)) {
+    if (!isStablePlatformId(id)) {
       throw invalidDefinition(
         index,
         'id',
@@ -99,7 +105,7 @@ export function normalizePlatformDefinitions(definitions) {
       domainOwners.set(domain, id)
     }
 
-    return Object.freeze({
+    const platform = {
       id,
       name: name.trim(),
       category: category.trim(),
@@ -107,7 +113,16 @@ export function normalizePlatformDefinitions(definitions) {
       aliases,
       enabled,
       productStatus
-    })
+    }
+
+    if (definition.candidateMetadata !== undefined) {
+      if (enabled || ENABLED_STATUSES.has(productStatus)) {
+        throw invalidDefinition(index, 'candidateMetadata', 'requires a non-operational status')
+      }
+      platform.candidateMetadata = normalizeCandidateMetadata(definition.candidateMetadata, index)
+    }
+
+    return Object.freeze(platform)
   })
 
   // Reserve disabled domains too. A future enablement must not introduce an ownership overlap.

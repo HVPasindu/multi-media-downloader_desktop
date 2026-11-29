@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { platformRegistry } from '../../src/main/backend/providers/platformRegistry/platformRegistry.js'
 
 /**
  * ============================================================================
@@ -41,8 +42,8 @@ export function assertMediaAnalyzeResponse(status, body) {
   assert.equal(typeof data.id, 'string', 'id must be a string')
   assert.equal(typeof data.platform, 'string', 'platform must be a string')
   assert.ok(
-    ['youtube', 'facebook', 'instagram', 'tiktok', 'twitter'].includes(data.platform),
-    'platform must be one of 5 supported platforms'
+    platformRegistry.getPlatform(data.platform)?.enabled === true,
+    'platform must identify an enabled provider'
   )
   assert.equal(typeof data.sourceUrl, 'string', 'sourceUrl must be string')
   assert.equal(typeof data.title, 'string', 'title must be string')
