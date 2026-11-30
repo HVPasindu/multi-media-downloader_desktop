@@ -127,7 +127,7 @@ POST /api/media/analyze
     "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
   }
   ```
-  - `url` (_string_, required): Valid media URL belonging to one of the 5 supported platforms (`youtube`, `facebook`, `instagram`, `tiktok`, `twitter`). Must be $\le 2048$ characters.
+  - `url` (_string_, required): Valid media URL admitted by the backend. Currently enabled provider IDs are `youtube`, `facebook`, `instagram`, `tiktok`, and `twitter`. The URL must be at most 2048 characters.
 - **Success Response (200 OK):**
   ```json
   {
@@ -166,6 +166,9 @@ POST /api/media/analyze
     }
   }
   ```
+  - `data.platform` (_string_) is a stable provider ID of 1 to 50 characters matching `^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$`. The server derives it from the validated URL and registry. String validity alone grants no admission.
+  - Internet Archive (`internetarchive`) and Jamendo (`jamendo`) are registered as disabled candidates. Their URLs remain unsupported in this endpoint.
+  - The current response fields and five existing IDs are preserved. Clients generated from the previous closed enum may need updating before future IDs are emitted.
 - **Error Responses:**
   - `400 Bad Request`: Invalid URL, unsupported scheme (`file://`, `ftp://`), loopback/private destination (`127.0.0.1`, `localhost`), credentials in URL, or nonstandard port.
   - `401 Unauthorized`: Missing or invalid Bearer token.
