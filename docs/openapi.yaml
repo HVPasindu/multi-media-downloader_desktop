@@ -533,6 +533,16 @@ components:
                   type: array
                   items:
                     type: object
+            extractionStatus:
+              type: object
+              description: Present when the media engine reports partial format availability.
+              required: [partial, code]
+              properties:
+                partial:
+                  type: boolean
+                code:
+                  type: string
+                  enum: [PROVIDER_JAVASCRIPT_FAILED, PARTIAL_FORMATS]
             mediaItemId:
               type: integer
               example: 1

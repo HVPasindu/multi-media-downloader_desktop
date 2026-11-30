@@ -1386,6 +1386,11 @@ export default function DownloaderPage() {
             )}
           </div>
 
+          {analyzedMedia?.extractionStatus?.partial && (
+            <p role="status" className="text-xs text-text-muted">
+              The provider returned a partial format list. Some qualities may be missing.
+            </p>
+          )}
           {selectedFormat === 'mp4' && (
             <VideoCompatibilitySelector
               value={videoDownloadMode}

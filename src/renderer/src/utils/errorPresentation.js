@@ -106,6 +106,13 @@ export const ERROR_PRESENTATION_MAP = Object.freeze({
     defaultMessage: 'The application could not prepare an exact source for Editing & Playback.',
     isRetryable: true
   },
+  MEDIA_ENGINE_PARTIAL_FORMATS: {
+    code: 'MEDIA_ENGINE_PARTIAL_FORMATS',
+    title: 'Media Engine Compatibility Issue',
+    guidance: 'Retry after the provider JavaScript compatibility issue is addressed',
+    defaultMessage: 'A provider JavaScript error left the selected source unavailable.',
+    isRetryable: false
+  },
   EDITING_SOURCE_UNAVAILABLE: {
     code: 'EDITING_SOURCE_UNAVAILABLE',
     title: 'Provider Source Unavailable',

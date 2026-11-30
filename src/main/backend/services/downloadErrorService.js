@@ -6,6 +6,7 @@ export const DOWNLOAD_ERROR_CODES = Object.freeze({
   MEDIA_UNAVAILABLE: 'MEDIA_UNAVAILABLE',
   SOURCE_ACCESS_DENIED: 'SOURCE_ACCESS_DENIED',
   FORMAT_UNAVAILABLE: 'FORMAT_UNAVAILABLE',
+  MEDIA_ENGINE_PARTIAL_FORMATS: 'MEDIA_ENGINE_PARTIAL_FORMATS',
   JAVASCRIPT_RUNTIME_NOT_FOUND: 'JAVASCRIPT_RUNTIME_NOT_FOUND',
   EDITING_PLAN_INVALID: 'EDITING_PLAN_INVALID',
   EDITING_SOURCE_UNAVAILABLE: 'EDITING_SOURCE_UNAVAILABLE',
@@ -36,6 +37,8 @@ export const DEFAULT_ERROR_MESSAGES = Object.freeze({
     'This media requires access that is not available to the downloader.',
   [DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE]:
     'The requested media format or quality is not available.',
+  [DOWNLOAD_ERROR_CODES.MEDIA_ENGINE_PARTIAL_FORMATS]:
+    'A provider JavaScript error left the selected source unavailable. Retry after the media engine compatibility issue is addressed.',
   [DOWNLOAD_ERROR_CODES.JAVASCRIPT_RUNTIME_NOT_FOUND]:
     'The bundled Node.js runtime is missing or invalid. Verify the application binaries before retrying.',
   [DOWNLOAD_ERROR_CODES.EDITING_PLAN_INVALID]:

@@ -40,12 +40,14 @@ const runtime = {
           const parent = args[args.indexOf('-P') + 1]
           const jobMarker = args[args.indexOf('-o') + 1].match(/\[job-\d+\]/)[0]
           if (runtime.rejectAcquisition) {
+            if (runtime.solverWarning) child.stderr.write(runtime.solverWarning)
             child.stderr.write('ERROR: Requested format is not available\n')
             child.emit('close', 1, null)
             return
           }
           const output = join(parent, 'acquired ' + jobMarker + '.mp4')
           await copyFile(av1, output, 1)
+          if (runtime.solverWarning) child.stderr.write(runtime.solverWarning)
           child.stdout.write('[download] 100% APPLAN2_PROGRESS:' + JSON.stringify({
             status: 'finished', filename: output, downloaded_bytes: 45000, total_bytes: 45000
           }) + '\n')
@@ -207,8 +209,9 @@ async function invoke(handler, body) {
 test('R1-020–031,036 actual controller, production preparation, and process-mocked dispatch', async (t) => {
   // Guard URL security's real DNS boundary. Only the offline fixture host can be requested.
   const { default: dns } = await import('node:dns')
+  let expectedHostname = 'youtube.com'
   t.mock.method(dns.promises, 'lookup', async (hostname) => {
-    assert.equal(hostname, 'youtube.com')
+    assert.equal(hostname, expectedHostname)
     return [{ address: '93.184.216.34', family: 4 }]
   })
   t.after(async () => {
@@ -223,9 +226,16 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
   const { MediaItem, DownloadJob, DownloadFile } = initializeModels(sequelize)
   await MediaItem.create({ source_url: sourceUrl, platform: 'youtube', title: 'Controlled fixture' })
   queue.setExecutorForTesting(async () => {})
-  analyzer.setAnalyzerForTesting(async (url) => {
+  analyzer.setAnalyzerForTesting(async (url, options) => {
     assert.equal(url, sourceUrl)
-    return parsed([picture(), sound(), combined({ dynamic_range: 'HDR10' })])
+    const result = parsed([picture(), sound(), combined({ dynamic_range: 'HDR10' })])
+    if (runtime.solverWarning) {
+      if (options.refreshPartial) {
+        assert.deepEqual(options.toolchain, { executablePath: tools['yt-dlp'], jsRuntimeOption: 'node:' + tools.node })
+      }
+      result.extractionStatus = { partial: true, code: 'PROVIDER_JAVASCRIPT_FAILED' }
+    }
+    return result
   })
   const body = { mediaItemId: 1, outputFormat: 'mp4', quality: '360p', videoDownloadMode: 'editing' }
   const create = (data) => invoke(controller.createDownloadJobController, data)
@@ -299,4 +309,63 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
     error_message: '[JAVASCRIPT_RUNTIME_NOT_FOUND] Missing bundled runtime' }).statusText
   assert.match(message, /Runtime/)
   assert.doesNotMatch(message, /quality/i)
+
+  await t.test('R2-002–003,008–011,018,027,029 degraded acquisition dispatch preserves exact source and mode', async () => {
+    runtime.solverWarning = '[youtube] n challenge solving failed: Some formats may be missing. private-placeholder\n'
+    runtime.rejectAcquisition = false
+    const job = await create(body)
+    assert.equal(job.code, 201)
+    const prepared = await service.prepareDownloadJobExecution(job.data.data.id)
+    assert.equal(prepared.args[prepared.args.indexOf('-f') + 1], '397+140')
+    const completed = await service.executeDownloadJob(job.data.data.id)
+    assert.equal(completed.job.video_download_mode, 'editing')
+    assert.equal(completed.job.downloaded_bytes, 45000)
+    assert.equal(completed.job.status, 'completed')
+
+    const refused = await create(body)
+    runtime.rejectAcquisition = true
+    await assert.rejects(() => service.executeDownloadJob(refused.data.data.id), {
+      code: 'MEDIA_ENGINE_PARTIAL_FORMATS'
+    })
+    const record = await DownloadJob.findByPk(refused.data.data.id)
+    assert.equal(record.status, 'failed')
+    assert.equal(record.downloaded_bytes, 0)
+    assert.doesNotMatch(record.error_message, /private-placeholder|addOnDisposeCallback/)
+    assert.equal(await DownloadFile.count({ where: { download_job_id: record.id } }), 0)
+  })
+
+  await t.test('R2-MP-001–015 production preparation shares mode contracts across enabled providers', async () => {
+    for (const [host, platform, width, height, id] of [
+      ['youtube.com', 'youtube', 1280, 720, '22'],
+      ['facebook.com', 'facebook', 854, 480, 'sd'],
+      ['instagram.com', 'instagram', 720, 1280, 'dash_1'],
+      ['tiktok.com', 'tiktok', 540, 960, 'h264_540p'],
+      ['x.com', 'twitter', 960, 540, 'hls-1100']
+    ]) {
+      expectedHostname = host
+      const url = 'https://' + host + '/offline-r2-preparation'
+      const quality = height + 'p'
+      const item = await MediaItem.create({ source_url: url, platform, title: 'Offline fixture' })
+      analyzer.setAnalyzerForTesting(async (requestUrl) => {
+        assert.equal(requestUrl, url)
+        return analyzer.parseMediaMetadata(raw([combined({ width, height, format_id: id })]), platform, url)
+      })
+      for (const mode of ['editing', 'original', 'mp3']) {
+        const job = await service.createDownloadJob({
+          mediaItemId: item.id,
+          outputFormat: mode === 'mp3' ? 'mp3' : 'mp4',
+          videoDownloadMode: mode === 'mp3' ? undefined : mode,
+          quality,
+          audioBitrateKbps: 192
+        })
+        const result = await service.prepareDownloadJobExecution(job.id)
+        const selector = result.args[result.args.indexOf('-f') + 1]
+        assert.equal(result.args.at(-1), url)
+        assert.equal(selector, mode === 'editing' ? 'b[format_id=' + id + ']' : mode === 'original' ? id : 'ba')
+        if (mode === 'editing') {
+          assert.deepEqual([result.editingPlan.width, result.editingPlan.height], [width, height])
+        }
+      }
+    }
+  })
 })

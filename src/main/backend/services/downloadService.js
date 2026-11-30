@@ -48,6 +48,7 @@ import {
 } from './processInterruptionService.js'
 import { isEditingJob, normalizeVideoDownloadMode } from './videoCompatibility/videoDownloadMode.js'
 import { isExactEditingSelector, selectEditingFormat } from './videoCompatibility/compatibleFormatSelector.js'
+import { inspectEngineDiagnostics } from './mediaEngineCompatibility.js'
 import {
   convertEditingSource,
   editingProbeArgs,
@@ -145,6 +146,7 @@ export class DownloadPausedError extends Error {
 // Step 09.F - Detect yt-dlp resume/range incompatibility (HTTP 416 / Requested Range Not Satisfiable)
 export function isResumeIncompatibilityError(error) {
   if (!error) return false
+  if (error.details?.resumeIncompatible === true) return true
   const raw = String(error?.cause?.stderr || error?.message || error?.stderr || '').toLowerCase()
 
   return (
@@ -533,6 +535,9 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
         }
 
         let errorOutput = ''
+        let solverFailed = false
+        let formatUnavailable = false
+        let resumeIncompatible = false
         let stdoutBuffer = ''
         let finalFilePath = null
 
@@ -583,12 +588,7 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
 
           if (cleanLine.startsWith(fileMarker)) {
             finalFilePath = cleanLine.slice(fileMarker.length).trim()
-
-            if (!options.editingAcquisition) console.log('[yt-dlp] Final file:', finalFilePath)
           } else {
-            // Print the yt-dlp output
-            if (!options.editingAcquisition) console.log('[yt-dlp]', cleanLine)
-
             // Forward structured output lines to the caller
             if (typeof onOutputLine === 'function') {
               try {
@@ -632,8 +632,10 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
         child.stderr.on('data', (text) => {
           if (options.localConversion) return
           errorOutput = (errorOutput + text).slice(-2000)
-
-          if (!options.editingAcquisition) console.error('[yt-dlp]', text.trimEnd())
+          const diagnostics = inspectEngineDiagnostics(errorOutput, options.platform)
+          solverFailed ||= diagnostics.solverFailed
+          formatUnavailable ||= diagnostics.formatUnavailable
+          resumeIncompatible ||= isResumeIncompatibilityError({ stderr: errorOutput })
         })
 
         // Handle failure to start yt-dlp
@@ -691,6 +693,9 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
           // If yt-dlp exits 0, the download completed — a Pause or Cancel that arrived
           // milliseconds before the process closed must not convert a completed job to 'failed'.
           if (exitCode === 0 && !(options.localConversion && processEntry.cancelRequested)) {
+            if (solverFailed) {
+              console.warn('[download] Acquisition continued after provider JavaScript warning', { jobId: options.jobId })
+            }
             settleResolve({
               success: true,
               exitCode,
@@ -724,24 +729,15 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
             stderr: errorOutput
           })
 
-          if (options.editingAcquisition) {
-            const code = classified.code === DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE
-              ? DOWNLOAD_ERROR_CODES.EDITING_SOURCE_UNAVAILABLE
-              : classified.code
-            console.warn('[download] Editing acquisition failed', { jobId: options.jobId, code, exitCode })
-            settleReject(new DownloadError(code))
-            return
+          let code = classified.code
+          if (solverFailed && formatUnavailable &&
+              ['FORMAT_UNAVAILABLE', 'MEDIA_UNAVAILABLE', 'YT_DLP_FAILED', 'UNKNOWN_ERROR'].includes(code)) {
+            code = DOWNLOAD_ERROR_CODES.MEDIA_ENGINE_PARTIAL_FORMATS
+          } else if (options.editingAcquisition && code === DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE) {
+            code = DOWNLOAD_ERROR_CODES.EDITING_SOURCE_UNAVAILABLE
           }
-
-          settleReject(
-            new DownloadError(classified.code, classified.message, {
-              cause: {
-                exitCode,
-                signal,
-                stderr: errorOutput.trim()
-              }
-            })
-          )
+          console.warn('[download] Acquisition exited', { jobId: options.jobId, code, exitCode })
+          settleReject(new DownloadError(code, null, { details: { resumeIncompatible } }))
         })
       })
       .catch((pathError) => {
@@ -1293,7 +1289,8 @@ export async function prepareDownloadJobExecution(jobId) {
   }
 
   const mode = normalizeVideoDownloadMode(job.output_format, job.video_download_mode ?? undefined)
-  if (mode !== 'editing') await validateMediaUrl(media.source_url)
+  let admission
+  if (mode !== 'editing') admission = await validateMediaUrl(media.source_url)
 
   // Get the selected or default download folder
   const savedPath = await getSavedDownloadPath(AppSetting)
@@ -1316,8 +1313,18 @@ export async function prepareDownloadJobExecution(jobId) {
   if (mode === 'editing') {
     if (editingSource || existingValidFile) validateMediaUrlSyntax(media.source_url)
     else {
-      await validateMediaUrl(media.source_url)
+      admission = await validateMediaUrl(media.source_url)
       editingTools = await resolveEditingAcquisitionTools()
+    }
+  }
+
+  let toolchain
+  if (editingTools) {
+    toolchain = { executablePath: editingTools.ytDlp, jsRuntimeOption: 'node:' + editingTools.runtime }
+  } else if (mode !== 'editing') {
+    toolchain = {
+      executablePath: await resolveYtDlpPath(),
+      jsRuntimeOption: await resolveJavaScriptRuntimeOption()
     }
   }
 
@@ -1327,11 +1334,11 @@ export async function prepareDownloadJobExecution(jobId) {
   let editingPlan = null
 
   if (job.output_format === 'mp4' && !editingSource && !(mode === 'editing' && existingValidFile)) {
-    const analysis = await analyzeMedia(media.source_url)
+    const analysis = await analyzeMedia(media.source_url, { toolchain, refreshPartial: mode === 'editing' })
     const availableFormats = analysis.availableFormats ?? {}
 
     const resolved = mode === 'editing'
-      ? selectEditingFormat(availableFormats, job.quality)
+      ? selectEditingFormat(availableFormats, job.quality, { partialExtraction: analysis.extractionStatus?.partial })
       : resolveMp4FormatSelector(availableFormats, job.quality)
     if (mode === 'editing') editingPlan = resolved
     mp4FormatSelector = resolved.selector
@@ -1368,17 +1375,7 @@ export async function prepareDownloadJobExecution(jobId) {
   }
 
   // Step 04.43 - Resolve packaged/dev FFmpeg location and JS runtime options
-  let downloadExecutable
-  let jsRuntimeOption
-  let ffmpegLocation
-  if (mode === 'editing') {
-    downloadExecutable = editingTools.ytDlp
-    jsRuntimeOption = 'node:' + editingTools.runtime
-    ffmpegLocation = dirname(editingTools.ffmpeg)
-  } else {
-    jsRuntimeOption = await resolveJavaScriptRuntimeOption()
-    ffmpegLocation = await resolveFFmpegLocationDirectory()
-  }
+  const ffmpegLocation = editingTools ? dirname(editingTools.ffmpeg) : await resolveFFmpegLocationDirectory()
 
   // Prepare yt-dlp arguments
   const args = buildYtDlpArgs({
@@ -1390,7 +1387,7 @@ export async function prepareDownloadJobExecution(jobId) {
     mp4FormatSelector,
     jobId: job.id,
     tempPath,
-    jsRuntimeOption,
+    jsRuntimeOption: toolchain.jsRuntimeOption,
     ffmpegLocation,
     videoDownloadMode: mode
   })
@@ -1400,7 +1397,8 @@ export async function prepareDownloadJobExecution(jobId) {
     downloadPath,
     tempPath,
     args,
-    downloadExecutable,
+    downloadExecutable: toolchain.executablePath,
+    platform: admission?.platform,
     existingValidFile,
     editingPlan
   }
@@ -2357,6 +2355,7 @@ export async function executeDownloadJob(jobId, options = {}) {
         jobId,
         managedByJobExecutor: true,
         editingAcquisition: editing,
+        platform: execution.platform,
         ...(execution.downloadExecutable ? { executablePath: execution.downloadExecutable } : {})
       }
     )

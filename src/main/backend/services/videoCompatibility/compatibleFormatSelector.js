@@ -6,12 +6,19 @@ const AUDIO = new Set(['aac', 'opus', 'mp3'])
 const SDR_OR_UNKNOWN = new Set(['', 'sdr', 'unknown', 'unspecified'])
 const EDITING_SOURCES = Symbol('editingSources')
 const EXACT_EDITING_SELECTOR =
-  /^(?:b|all)\[format_id=([a-z0-9][a-z0-9_-]{0,79})\]$|^(?:bv|all)\[format_id=([a-z0-9][a-z0-9_-]{0,79})\]\+(?:ba|all)\[format_id=([a-z0-9][a-z0-9_-]{0,79})\]$/i
+  /^(b|bv|ba|all)\[format_id=([A-Za-z0-9][A-Za-z0-9_-]{0,79})\]$|^(\d{1,80})$/
 
 export function isExactEditingSelector(value) {
   if (typeof value !== 'string') return false
-  const match = EXACT_EDITING_SELECTOR.exec(value)
-  return Boolean(match && (match[1] || match[2] !== match[3]))
+  const parts = value.split('+')
+  if (parts.length > 2) return false
+  const ids = parts.map((part, index) => {
+    const match = EXACT_EDITING_SELECTOR.exec(part)
+    if (!match || match[0] !== part) return null
+    const expectedRole = parts.length === 1 ? 'b' : index === 0 ? 'bv' : 'ba'
+    return match[3] || (match[1] === 'all' || match[1] === expectedRole ? match[2] : null)
+  })
+  return ids.every(Boolean) && (ids.length === 1 || ids[0] !== ids[1])
 }
 
 export function normalizeCodec(value) {
@@ -109,7 +116,7 @@ export function addEditingAvailability(formats, sources) {
   })
 }
 
-export function selectEditingFormat(formats, quality) {
+export function selectEditingFormat(formats, quality, { partialExtraction = false } = {}) {
   const plan = findEditingFormat(formats, quality)
   if (!plan) {
     throw new DownloadError(
@@ -117,5 +124,14 @@ export function selectEditingFormat(formats, quality) {
       'Editing & Playback is unavailable at this quality. Try Original Quality.'
     )
   }
-  return plan
+  if (!partialExtraction) return plan
+  // Keep the same source IDs. A degraded snapshot may not supply the extractor's role fields.
+  const exactId = (id) => /^\d+$/.test(id) ? id : 'all[format_id=' + id + ']'
+  return {
+    ...plan,
+    selector: plan.combined
+      ? exactId(plan.videoFormatId)
+      : exactId(plan.videoFormatId) + '+' + exactId(plan.audioFormatId),
+    provisional: true
+  }
 }
