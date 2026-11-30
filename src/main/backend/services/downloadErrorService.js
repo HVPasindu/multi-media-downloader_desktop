@@ -15,6 +15,7 @@ export const DOWNLOAD_ERROR_CODES = Object.freeze({
   DISK_FULL: 'DISK_FULL',
   PERMISSION_DENIED: 'PERMISSION_DENIED',
   OUTPUT_VERIFICATION_FAILED: 'OUTPUT_VERIFICATION_FAILED',
+  EDITING_PROFILE_UNAVAILABLE: 'EDITING_PROFILE_UNAVAILABLE',
   DATABASE_ERROR: 'DATABASE_ERROR',
   UNKNOWN_ERROR: 'UNKNOWN_ERROR'
 })
@@ -47,6 +48,8 @@ export const DEFAULT_ERROR_MESSAGES = Object.freeze({
     'The application does not have permission to write to the selected location.',
   [DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED]:
     'Downloaded file could not be verified or is corrupted.',
+  [DOWNLOAD_ERROR_CODES.EDITING_PROFILE_UNAVAILABLE]:
+    'This file cannot meet the Editing & Playback profile. Try Original Quality.',
   [DOWNLOAD_ERROR_CODES.DATABASE_ERROR]:
     'The database was temporarily busy and could not record the download. Please retry.',
   [DOWNLOAD_ERROR_CODES.UNKNOWN_ERROR]: 'The download failed due to an unexpected error.'

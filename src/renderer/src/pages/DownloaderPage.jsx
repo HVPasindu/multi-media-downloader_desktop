@@ -44,6 +44,7 @@ import {
 } from '../utils/mediaMetadata'
 import { extractUrlFromDataTransfer, validateMediaUrlInput } from '../utils/mediaUrlInput'
 import { useDownloadDuplicateGuard } from '../hooks/useDownloadDuplicateGuard'
+import VideoCompatibilitySelector from '../features/videoCompatibility/VideoCompatibilitySelector'
 
 /**
  * Downloader Page - Fully refined to match Reference Image 1.
@@ -85,6 +86,7 @@ export default function DownloaderPage() {
   // Step 03 & 04: Format & Quality & Bitrate selection state
   const [selectedFormat, setSelectedFormat] = useState('mp4')
   const [selectedVideoQuality, setSelectedVideoQuality] = useState('best')
+  const [videoDownloadMode, setVideoDownloadMode] = useState('editing')
   const [selectedAudioBitrate, setSelectedAudioBitrate] = useState(192)
   const [isPreferencesLoading, setIsPreferencesLoading] = useState(true)
 
@@ -756,7 +758,8 @@ export default function DownloaderPage() {
       payload = {
         mediaItemId: analyzedMedia.mediaItemId,
         outputFormat: 'mp4',
-        quality: resolvedQuality
+        quality: resolvedQuality,
+        videoDownloadMode
       }
     } else if (selectedFormat === 'mp3') {
       if (!mp3Available) {
@@ -976,11 +979,12 @@ export default function DownloaderPage() {
   const isMp3Active = selectedFormat === 'mp3' && Boolean(analyzedMedia) && mp3Available
 
   // Step 02: Duplicate Download Guard hook
-  const { isCheckingDuplicate, isDuplicate, duplicateJob, refreshDuplicateStatus } =
+  const { isCheckingDuplicate, isDuplicate, duplicateJob, refreshDuplicateStatus, invalidateSelection } =
     useDownloadDuplicateGuard({
       mediaItemId: analyzedMedia?.mediaItemId,
       selectedFormat,
       selectedVideoQuality,
+      videoDownloadMode,
       selectedAudioBitrate,
       mp4Qualities,
       highestAvailableQuality,
@@ -1375,6 +1379,17 @@ export default function DownloaderPage() {
               </div>
             )}
           </div>
+
+          {selectedFormat === 'mp4' && (
+            <VideoCompatibilitySelector
+              value={videoDownloadMode}
+              disabled={isSubmittingDownload}
+              onChange={(mode) => {
+                invalidateSelection()
+                setVideoDownloadMode(mode)
+              }}
+            />
+          )}
 
           {/* Section 3 & 4: Dynamic Quality & Bitrate (Step 03 & Step 04 - No Fake Buttons) */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

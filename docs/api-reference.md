@@ -205,6 +205,8 @@ POST /api/downloads
   - `outputFormat` (_string_, required): `"mp4"` or `"mp3"`.
   - `quality` (_string_, required if `outputFormat === "mp4"`): Video resolution matching `^\d+p$` (e.g. `"1080p"`, `"720p"`).
   - `audioBitrateKbps` (_integer_, required if `outputFormat === "mp3"`): Allowed bitrates: `128`, `192`, or `320`.
+  - `videoDownloadMode` (_string_, optional for MP4) accepts `editing` for verified H.264/AAC output or `original` to preserve the selected source encoding where practical. Omission retains Original Quality for existing callers. MP3 ignores this field.
+  - `POST /api/downloads/check-duplicate` accepts the same mode field. MP4 duplicates are compared within the mode. An older MP4 job with no recorded mode is treated as Original Quality. Response job data may expose the stored mode as `video_download_mode`.
 - **Success Response — New Job Created (201 Created):**
   ```json
   {

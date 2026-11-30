@@ -453,6 +453,12 @@ export async function assertNoJobOutputFileConflict(downloadPath, jobId, options
     // Non-partial file matching [job-ID] found.
     // If empty (0 bytes) or corrupted orphan from a prior aborted execution, remove it safely.
     if (entryStat.size <= 0) {
+      if (options.preserveConflicts) {
+        throw new DownloadError(
+          DOWNLOAD_ERROR_CODES.EDITING_PROFILE_UNAVAILABLE,
+          'An empty file already occupies this editing job output. It has been preserved.'
+        )
+      }
       await removeJobOwnedOutputFile(fullEntryPath, cleanPath, jobId)
       continue
     }
@@ -461,6 +467,12 @@ export async function assertNoJobOutputFileConflict(downloadPath, jobId, options
     if (options.expectedFormat) {
       const ext = path.extname(entryName).slice(1).toLowerCase()
       if (ext !== options.expectedFormat.toLowerCase()) {
+        if (options.preserveConflicts) {
+          throw new DownloadError(
+            DOWNLOAD_ERROR_CODES.EDITING_PROFILE_UNAVAILABLE,
+            'An existing file conflicts with this editing job output. It has been preserved.'
+          )
+        }
         await removeJobOwnedOutputFile(fullEntryPath, cleanPath, jobId)
         continue
       }
@@ -468,6 +480,13 @@ export async function assertNoJobOutputFileConflict(downloadPath, jobId, options
 
     // If caller allows adoption of valid existing job-owned output
     if (options.allowAdoption) {
+      if (options.preserveConflicts &&
+          (existingCandidate || !entryName.endsWith(' ' + jobMarker + '.mp4'))) {
+        throw new DownloadError(
+          DOWNLOAD_ERROR_CODES.EDITING_PROFILE_UNAVAILABLE,
+          'The existing editing job output is ambiguous. Existing files have been preserved.'
+        )
+      }
       existingCandidate = fullEntryPath
       continue
     }

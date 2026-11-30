@@ -535,6 +535,10 @@ components:
           type: string
           pattern: '^\d+p$'
           example: 1080p
+        videoDownloadMode:
+          type: string
+          enum: [editing, original]
+          description: Optional MP4 mode. Omitting it retains original encoding where practical. The field is ignored for MP3.
         audioBitrateKbps:
           type: integer
           enum: [128, 192, 320]
@@ -569,6 +573,9 @@ components:
               enum: [mp4, mp3]
             quality:
               type: [string, 'null']
+            video_download_mode:
+              type: [string, 'null']
+              enum: [editing, original, null]
             audio_bitrate_kbps:
               type: [integer, 'null']
 
@@ -598,6 +605,9 @@ components:
           enum: [mp4, mp3]
         quality:
           type: [string, 'null']
+        video_download_mode:
+          type: [string, 'null']
+          enum: [editing, original, null]
         audio_bitrate_kbps:
           type: [integer, 'null']
         progress:

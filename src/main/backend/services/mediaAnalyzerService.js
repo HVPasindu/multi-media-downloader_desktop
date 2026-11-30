@@ -824,6 +824,11 @@ export function parseMediaMetadata(metadata, platform, sourceUrl) {
     (format) => format && typeof format === 'object' && !Array.isArray(format)
   )
 
+  const formatIdCounts = new Map()
+  for (const { format_id: id } of validFormats) {
+    if (typeof id === 'string') formatIdCounts.set(id, (formatIdCounts.get(id) ?? 0) + 1)
+  }
+
   // Audio-only source formats (separate audio tracks)
   const audioFormats = validFormats
     .filter((format) => isAudioOnlyFormat(format))
@@ -843,8 +848,10 @@ export function parseMediaMetadata(metadata, platform, sourceUrl) {
 
       return {
         formatId: format.format_id ?? null,
+        ...(formatIdCounts.get(format.format_id) > 1 ? { formatIdAmbiguous: true } : {}),
         extension: format.ext ?? null,
         audioCodec,
+        ...(audioCodec === 'aac' && format.acodec !== 'aac' ? { audioCodecInferred: true } : {}),
         fileSize,
         isApproximate,
         audioBitrateKbps:
@@ -920,11 +927,13 @@ export function parseMediaMetadata(metadata, platform, sourceUrl) {
 
       return {
         formatId: format.format_id ?? null,
+        ...(formatIdCounts.get(format.format_id) > 1 ? { formatIdAmbiguous: true } : {}),
         quality: `${height}p`,
         height,
         width,
         extension: format.ext ?? null,
         videoCodec: format.vcodec ?? null,
+        ...(typeof format.dynamic_range === 'string' ? { videoDynamicRange: format.dynamic_range } : {}),
         audioCodec: format.acodec ?? null,
         audioIncluded,
         fileSize,

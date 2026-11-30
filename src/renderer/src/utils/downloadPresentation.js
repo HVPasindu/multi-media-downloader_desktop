@@ -258,8 +258,12 @@ export function normalizeDownloadJob(job, speedTracker = null) {
   let speedText = null
   let etaText = null
   let etaDisplay = null
+  const isPreparingEditing = isDownloading && job.video_download_mode === 'editing' && progress >= 99
 
-  if (isDownloading) {
+  if (isPreparingEditing) {
+    etaText = 'Preparing video for editing and playback...'
+    etaDisplay = etaText
+  } else if (isDownloading) {
     if (speedTracker && typeof speedTracker.get === 'function') {
       const prevSample = speedTracker.get(job.id)
       const speedResult = calculateDownloadSpeed(downloadedBytes, prevSample)
@@ -320,7 +324,9 @@ export function normalizeDownloadJob(job, speedTracker = null) {
     if (etaText && !['Finalizing...', 'Calculating...', 'ETA unavailable'].includes(etaText)) {
       details.push(etaText)
     }
-    statusText = details.length > 0 ? `Downloading (${details.join(' • ')})` : 'Downloading'
+    statusText = isPreparingEditing
+      ? etaText
+      : details.length > 0 ? `Downloading (${details.join(' • ')})` : 'Downloading'
     displayStatus = 'downloading'
   } else if (isPaused) {
     statusText = `Paused (${progress}%)`

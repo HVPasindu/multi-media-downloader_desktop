@@ -99,6 +99,9 @@ export function assertDownloadCreateResponse(status, body, expectDuplicate = fal
   if (format === 'mp4') {
     assert.equal(typeof data.quality, 'string', 'MP4 quality must be a string')
     assert.ok(/^\d+p$/.test(data.quality), 'quality must match resolution pattern e.g. 720p')
+    if (data.video_download_mode != null) {
+      assert.ok(['editing', 'original'].includes(data.video_download_mode), 'Invalid MP4 mode')
+    }
   } else {
     const bitrate = data.audio_bitrate_kbps ?? data.audioBitrateKbps
     assert.ok([128, 192, 320].includes(bitrate), 'MP3 bitrate must be 128, 192, or 320')

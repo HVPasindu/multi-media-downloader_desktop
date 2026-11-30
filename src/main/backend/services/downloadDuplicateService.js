@@ -1,6 +1,7 @@
 import { Op } from 'sequelize'
 import { getDatabase } from '../config/database.js'
 import { SUPPORTED_MP3_BITRATES } from './downloadService.js'
+import { normalizeVideoDownloadMode } from './videoCompatibility/videoDownloadMode.js'
 
 // Track in-flight download creation requests to prevent simultaneous race conditions
 const pendingDownloadRequests = new Map()
@@ -103,7 +104,8 @@ export function buildDownloadRequestIdentity({
   sourceUrl,
   outputFormat,
   quality = null,
-  audioBitrateKbps = null
+  audioBitrateKbps = null,
+  videoDownloadMode
 }) {
   if (typeof sourceUrl !== 'string' || !sourceUrl.trim()) {
     throw new Error('A valid source URL is required to build download request identity')
@@ -129,7 +131,8 @@ export function buildDownloadRequestIdentity({
     if (typeof quality !== 'string' || !/^\d+p$/.test(quality)) {
       throw new Error('A valid video quality is required for MP4 download identity')
     }
-    return `${mediaKey}:mp4:${quality}`
+    const mode = normalizeVideoDownloadMode(outputFormat, videoDownloadMode)
+    return `${mediaKey}:mp4:${quality}${mode === 'editing' ? ':editing' : ''}`
   }
 
   throw new Error('Unsupported output format')
@@ -153,7 +156,8 @@ export async function findActiveDuplicateDownload({
   mediaItemId = null,
   outputFormat,
   quality = null,
-  audioBitrateKbps = null
+  audioBitrateKbps = null,
+  videoDownloadMode
 }) {
   if (!['mp4', 'mp3'].includes(outputFormat)) {
     return null
@@ -187,6 +191,8 @@ export async function findActiveDuplicateDownload({
       return null
     }
     whereClause.quality = quality
+    const mode = normalizeVideoDownloadMode(outputFormat, videoDownloadMode)
+    whereClause.video_download_mode = mode === 'editing' ? mode : { [Op.or]: ['original', null] }
   } else if (outputFormat === 'mp3') {
     if (!SUPPORTED_MP3_BITRATES.includes(audioBitrateKbps)) {
       throw new Error('A valid audio bitrate is required')
