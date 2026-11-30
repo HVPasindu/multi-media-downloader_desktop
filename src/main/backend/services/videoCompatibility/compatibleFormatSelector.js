@@ -3,6 +3,16 @@ import { DownloadError, DOWNLOAD_ERROR_CODES } from '../downloadErrorService.js'
 const SAFE_FORMAT_ID = /^[a-z0-9][a-z0-9_-]{0,79}$/i
 const VIDEO = new Set(['h264', 'hevc', 'av1', 'vp9', 'vp8'])
 const AUDIO = new Set(['aac', 'opus', 'mp3'])
+const SDR_OR_UNKNOWN = new Set(['', 'sdr', 'unknown', 'unspecified'])
+const EDITING_SOURCES = Symbol('editingSources')
+const EXACT_EDITING_SELECTOR =
+  /^(?:b|all)\[format_id=([a-z0-9][a-z0-9_-]{0,79})\]$|^(?:bv|all)\[format_id=([a-z0-9][a-z0-9_-]{0,79})\]\+(?:ba|all)\[format_id=([a-z0-9][a-z0-9_-]{0,79})\]$/i
+
+export function isExactEditingSelector(value) {
+  if (typeof value !== 'string') return false
+  const match = EXACT_EDITING_SELECTOR.exec(value)
+  return Boolean(match && (match[1] || match[2] !== match[3]))
+}
 
 export function normalizeCodec(value) {
   if (value == null || value === '') return 'missing'
@@ -19,9 +29,10 @@ export function normalizeCodec(value) {
   return 'unknown'
 }
 
-export function selectEditingFormat(formats, quality) {
-  const videos = Array.isArray(formats?.mp4Formats) ? formats.mp4Formats : []
-  const audio = Array.isArray(formats?.audioFormats) ? formats.audioFormats : []
+function findEditingFormat(formats, quality) {
+  const sources = formats?.[EDITING_SOURCES] ?? formats
+  const videos = Array.isArray(sources?.mp4Formats) ? sources.mp4Formats : []
+  const audio = Array.isArray(sources?.audioFormats) ? sources.audioFormats : []
   const idCounts = new Map()
   for (const { formatId } of [...videos, ...audio].filter(Boolean)) {
     idCounts.set(formatId, (idCounts.get(formatId) ?? 0) + 1)
@@ -36,28 +47,35 @@ export function selectEditingFormat(formats, quality) {
   let best = null
   for (const video of videos) {
     if (!usable(video) || video.quality !== quality || video.height !== height) continue
-    if (video.videoDynamicRange && video.videoDynamicRange !== 'SDR') continue
+    const range = String(video.videoDynamicRange ?? '').trim().toLowerCase()
+    if (!SDR_OR_UNKNOWN.has(range)) continue
     if (video.audioIncluded !== true && video.audioIncluded !== false) continue
     const videoCodec = normalizeCodec(video.videoCodec)
-    if (!VIDEO.has(videoCodec)) continue
+    if (!VIDEO.has(videoCodec) && video.inspectVideoCodec !== true) continue
 
     const audioOptions = video.audioIncluded === true ? [video] : audio.filter(usable)
     for (const track of audioOptions) {
       const audioCodec = track.audioCodecInferred ? 'unknown' : normalizeCodec(track.audioCodec)
-      if (!AUDIO.has(audioCodec)) continue
-      const score = (videoCodec === 'h264' ? 0 : 2) + (audioCodec === 'aac' ? 0 : 1)
+      if (!AUDIO.has(audioCodec) && track.inspectAudioCodec !== true) continue
+      const provisional = video.inspectVideoCodec === true || track.inspectAudioCodec === true || range !== 'sdr'
+      const unresolvedCodec = video.inspectVideoCodec === true || track.inspectAudioCodec === true
+      const score = (unresolvedCodec ? 4 : 0) + (videoCodec === 'h264' ? 0 : 2) + (audioCodec === 'aac' ? 0 : 1)
       const combined = track === video
       if (best && (score > best.score || (score === best.score && best.combined && !combined))) {
         continue
       }
       const sourceBytes = (Number(video.fileSize) || 0) + (combined ? 0 : Number(track.fileSize) || 0)
+      // The role-prefixed selectors require explicit codecs. When raw role evidence is
+      // independent of codec metadata, use the unique exact ID and verify the local file.
+      const exact = (role, formatId, uncertain) => (uncertain ? 'all' : role) + '[format_id=' + formatId + ']'
       best = {
         mode: 'editing',
         height,
         width: video.width ?? null,
         selector: combined
-          ? 'b[format_id=' + video.formatId + ']'
-          : 'bv[format_id=' + video.formatId + ']+ba[format_id=' + track.formatId + ']',
+          ? exact('b', video.formatId, unresolvedCodec)
+          : exact('bv', video.formatId, video.inspectVideoCodec) + '+' +
+            exact('ba', track.formatId, track.inspectAudioCodec),
         videoFormatId: video.formatId,
         audioFormatId: track.formatId,
         combined,
@@ -66,16 +84,38 @@ export function selectEditingFormat(formats, quality) {
         convertVideo: videoCodec !== 'h264',
         convertAudio: audioCodec !== 'aac',
         requiresInspection: true,
+        provisional,
+        sourceBytes: sourceBytes > 0 && (combined || (Number(video.fileSize) > 0 && Number(track.fileSize) > 0))
+          ? sourceBytes : null,
         estimatedRequiredBytes: sourceBytes ? Math.ceil(sourceBytes * (combined ? 3 : 4)) : null,
         score
       }
     }
   }
-  if (!best) {
+  return best
+}
+
+export function addEditingAvailability(formats, sources) {
+  Object.defineProperty(formats, EDITING_SOURCES, { value: sources })
+  const qualities = [...new Set(sources.mp4Formats.map(({ quality }) => quality))]
+    .sort((a, b) => parseInt(b, 10) - parseInt(a, 10))
+  formats.editingMp4 = qualities.flatMap((quality) => {
+    const plan = findEditingFormat(formats, quality)
+    return plan ? [{
+      quality,
+      status: plan.provisional ? 'provisional' : 'eligible',
+      sourceBytes: plan.sourceBytes
+    }] : []
+  })
+}
+
+export function selectEditingFormat(formats, quality) {
+  const plan = findEditingFormat(formats, quality)
+  if (!plan) {
     throw new DownloadError(
       DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE,
       'Editing & Playback is unavailable at this quality. Try Original Quality.'
     )
   }
-  return best
+  return plan
 }

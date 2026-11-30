@@ -149,7 +149,7 @@ export async function createDownloadJobController(req, res, next) {
       }
 
       // Reject unavailable video resolutions or media without verified MP4 streams
-      if (!availableQualities.includes(quality)) {
+      if (videoDownloadMode !== 'editing' && !availableQualities.includes(quality)) {
         return res.status(400).json({
           success: false,
           message:
@@ -164,7 +164,7 @@ export async function createDownloadJobController(req, res, next) {
           selectEditingFormat(analysis.availableFormats, quality)
         } catch (error) {
           if (error.code !== 'FORMAT_UNAVAILABLE') throw error
-          return res.status(400).json({ success: false, message: error.message })
+          return res.status(400).json({ success: false, code: error.code, message: error.message })
         }
       }
     }

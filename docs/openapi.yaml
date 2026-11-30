@@ -509,6 +509,22 @@ components:
                   type: array
                   items:
                     type: string
+                editingMp4:
+                  type: array
+                  description: Exact editing acquisition plans by resolution. Local verification is still required.
+                  items:
+                    type: object
+                    required: [quality, status, sourceBytes]
+                    properties:
+                      quality:
+                        type: string
+                        pattern: '^\d+p$'
+                      status:
+                        type: string
+                        enum: [eligible, provisional]
+                      sourceBytes:
+                        type: [integer, 'null']
+                        description: Estimated source transfer bytes when known, before local conversion.
                 mp4Formats:
                   type: array
                   items:

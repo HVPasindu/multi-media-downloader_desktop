@@ -20,10 +20,10 @@ function incompatible() {
   )
 }
 
-export async function requireEditingExecutable(path, errorCode) {
-  if (typeof path !== 'string' || !isAbsolute(path)) throw new DownloadError(errorCode)
+export async function requireEditingExecutable(path, errorCode, message) {
+  if (typeof path !== 'string' || !isAbsolute(path)) throw new DownloadError(errorCode, message)
   const info = await lstat(path).catch(() => null)
-  if (!info?.isFile() || info.isSymbolicLink()) throw new DownloadError(errorCode)
+  if (!info?.isFile() || info.isSymbolicLink()) throw new DownloadError(errorCode, message)
   return path
 }
 
@@ -155,6 +155,11 @@ export async function convertEditingSource(
   await assertRealPathInsideDirectory(destination, downloadPath)
   assertActive()
   // Publish a verified file in a single no-overwrite operation on the same volume.
-  await link(temporary, destination)
+  try {
+    await link(temporary, destination)
+  } catch (error) {
+    if (error.code === 'EEXIST') throw error
+    throw new DownloadError(DOWNLOAD_ERROR_CODES.EDITING_PUBLICATION_FAILED)
+  }
   return { filePath: destination, width: streams.picture.width }
 }

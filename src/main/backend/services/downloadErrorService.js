@@ -6,6 +6,10 @@ export const DOWNLOAD_ERROR_CODES = Object.freeze({
   MEDIA_UNAVAILABLE: 'MEDIA_UNAVAILABLE',
   SOURCE_ACCESS_DENIED: 'SOURCE_ACCESS_DENIED',
   FORMAT_UNAVAILABLE: 'FORMAT_UNAVAILABLE',
+  JAVASCRIPT_RUNTIME_NOT_FOUND: 'JAVASCRIPT_RUNTIME_NOT_FOUND',
+  EDITING_PLAN_INVALID: 'EDITING_PLAN_INVALID',
+  EDITING_SOURCE_UNAVAILABLE: 'EDITING_SOURCE_UNAVAILABLE',
+  EDITING_PUBLICATION_FAILED: 'EDITING_PUBLICATION_FAILED',
   YT_DLP_NOT_FOUND: 'YT_DLP_NOT_FOUND',
   FFMPEG_NOT_FOUND: 'FFMPEG_NOT_FOUND',
   FFPROBE_NOT_FOUND: 'FFPROBE_NOT_FOUND',
@@ -32,6 +36,14 @@ export const DEFAULT_ERROR_MESSAGES = Object.freeze({
     'This media requires access that is not available to the downloader.',
   [DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE]:
     'The requested media format or quality is not available.',
+  [DOWNLOAD_ERROR_CODES.JAVASCRIPT_RUNTIME_NOT_FOUND]:
+    'The bundled Node.js runtime is missing or invalid. Verify the application binaries before retrying.',
+  [DOWNLOAD_ERROR_CODES.EDITING_PLAN_INVALID]:
+    'No exact Editing & Playback source was prepared. Analyze the link again and retry.',
+  [DOWNLOAD_ERROR_CODES.EDITING_SOURCE_UNAVAILABLE]:
+    'The provider did not return the exact source selected for this job. Analyze the link again and retry.',
+  [DOWNLOAD_ERROR_CODES.EDITING_PUBLICATION_FAILED]:
+    'Could not publish the verified video without overwriting a file. Verify the folder supports hard links and is writable.',
   [DOWNLOAD_ERROR_CODES.YT_DLP_NOT_FOUND]:
     'yt-dlp executable was not found. Please ensure yt-dlp is installed and available in PATH.',
   [DOWNLOAD_ERROR_CODES.FFMPEG_NOT_FOUND]:

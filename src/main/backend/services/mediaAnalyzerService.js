@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { detectPlatform } from '../providers/providerManager.js'
+import { addEditingAvailability } from './videoCompatibility/compatibleFormatSelector.js'
+import { normalizeEditingSources } from './videoCompatibility/editingSourceFormats.js'
 import { resolveYtDlpPath, resolveJavaScriptRuntimeOption } from './executablePathService.js'
 
 const execFileAsync = promisify(execFile)
@@ -955,6 +957,7 @@ export function parseMediaMetadata(metadata, platform, sourceUrl) {
     mp4Formats,
     audioFormats
   }
+  addEditingAvailability(availableFormats, normalizeEditingSources(validFormats, formatIdCounts))
 
   return {
     id: metadata.id.trim(),

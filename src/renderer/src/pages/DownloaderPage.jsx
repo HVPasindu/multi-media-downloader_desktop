@@ -38,13 +38,16 @@ import { getSafeFriendlyErrorInfo } from '../utils/errorPresentation'
 import {
   formatMediaDuration,
   getMediaFormatAvailability,
-  extractMp4Qualities,
-  estimateMp4QualitySize,
   estimateMp3BitrateSize
 } from '../utils/mediaMetadata'
 import { extractUrlFromDataTransfer, validateMediaUrlInput } from '../utils/mediaUrlInput'
 import { useDownloadDuplicateGuard } from '../hooks/useDownloadDuplicateGuard'
 import VideoCompatibilitySelector from '../features/videoCompatibility/VideoCompatibilitySelector'
+import {
+  getMp4ModeAvailability,
+  getMp4ModeSize,
+  resolveModeQuality
+} from '../features/videoCompatibility/mp4ModeAvailability'
 
 /**
  * Downloader Page - Fully refined to match Reference Image 1.
@@ -459,13 +462,15 @@ export default function DownloaderPage() {
 
         // Step 03 & 04: Auto-select format & quality based on real stream availability
         const availability = getMediaFormatAvailability(metadata)
-        const availableMp4Qualities = availability.mp4Qualities
+        const availableMp4Qualities = getMp4ModeAvailability(metadata, videoDownloadMode).qualities
+        const hasMp4 = availability.mp4Available ||
+          getMp4ModeAvailability(metadata, 'editing').qualities.length > 0
 
-        if (availability.mp4Available && !availability.mp3Available) {
+        if (hasMp4 && !availability.mp3Available) {
           setSelectedFormat('mp4')
-        } else if (!availability.mp4Available && availability.mp3Available) {
+        } else if (!hasMp4 && availability.mp3Available) {
           setSelectedFormat('mp3')
-        } else if (availability.mp4Available && availability.mp3Available) {
+        } else if (hasMp4 && availability.mp3Available) {
           setSelectedFormat((prev) => (prev === 'mp3' ? 'mp3' : 'mp4'))
         } else {
           setSelectedFormat(null)
@@ -742,10 +747,7 @@ export default function DownloaderPage() {
         return
       }
 
-      let resolvedQuality = selectedVideoQuality
-      if (resolvedQuality === 'best' || !mp4Qualities.includes(resolvedQuality)) {
-        resolvedQuality = highestAvailableQuality
-      }
+      const resolvedQuality = resolveModeQuality(selectedVideoQuality, mp4Qualities)
 
       if (!resolvedQuality || !mp4Qualities.includes(resolvedQuality)) {
         setDownloadSubmitFeedback({
@@ -969,13 +971,17 @@ export default function DownloaderPage() {
 
   // Step 03 & 04: Format & Quality availability extraction (using verified MP4 qualities)
   const formatAvailability = getMediaFormatAvailability(analyzedMedia)
-  const { mp4Available, mp3Available } = formatAvailability
-  // eslint-disable-next-line react-hooks/preserve-manual-memoization
-  const mp4Qualities = useMemo(() => extractMp4Qualities(analyzedMedia), [analyzedMedia])
+  const { mp3Available } = formatAvailability
+  const editingAvailability = useMemo(() => getMp4ModeAvailability(analyzedMedia, 'editing'), [analyzedMedia])
+  const originalAvailability = useMemo(() => getMp4ModeAvailability(analyzedMedia, 'original'), [analyzedMedia])
+  const mp4Available = formatAvailability.mp4Available || editingAvailability.qualities.length > 0
+  const modeAvailability = videoDownloadMode === 'editing' ? editingAvailability : originalAvailability
+  const mp4Qualities = modeAvailability.qualities
   const highestAvailableQuality = mp4Qualities.length > 0 ? mp4Qualities[0] : null
+  const resolvedModeQuality = resolveModeQuality(selectedVideoQuality, mp4Qualities)
 
   // Visual isolation states between MP4 and MP3 configurations
-  const isMp4Active = selectedFormat === 'mp4' && Boolean(analyzedMedia) && mp4Available
+  const isMp4Active = selectedFormat === 'mp4' && mp4Qualities.length > 0
   const isMp3Active = selectedFormat === 'mp3' && Boolean(analyzedMedia) && mp3Available
 
   // Step 02: Duplicate Download Guard hook
@@ -988,7 +994,7 @@ export default function DownloaderPage() {
       selectedAudioBitrate,
       mp4Qualities,
       highestAvailableQuality,
-      enabled: Boolean(analyzedMedia && !isAnalyzing)
+      enabled: Boolean(analyzedMedia && !isAnalyzing && (selectedFormat !== 'mp4' || resolvedModeQuality))
     })
 
   // Determine whether showing a Retry button is appropriate (Step 02)
@@ -1386,6 +1392,8 @@ export default function DownloaderPage() {
               disabled={isSubmittingDownload}
               onChange={(mode) => {
                 invalidateSelection()
+                const next = mode === 'editing' ? editingAvailability : originalAvailability
+                if (!resolveModeQuality(selectedVideoQuality, next.qualities)) setSelectedVideoQuality(null)
                 setVideoDownloadMode(mode)
               }}
             />
@@ -1411,7 +1419,11 @@ export default function DownloaderPage() {
                   </div>
                 ) : mp4Qualities.length === 0 ? (
                   <div className="w-full py-3 px-3 rounded-xl border border-rose-500/20 bg-rose-500/10 text-center text-rose-400 text-xs">
-                    No compatible MP4 video stream is available for this media.
+                    {videoDownloadMode === 'original'
+                      ? 'Original Quality has no MP4 resolutions for this media.'
+                      : modeAvailability.known
+                        ? 'Editing & Playback has no usable resolution for this media. You can select Original Quality.'
+                        : 'Editing availability could not be determined. Analyze the link again or select Original Quality.'}
                   </div>
                 ) : (
                   [
@@ -1421,13 +1433,15 @@ export default function DownloaderPage() {
                       sub: highestAvailableQuality
                         ? `${highestAvailableQuality} 👑`
                         : 'Available 👑',
-                      size: estimateMp4QualitySize(analyzedMedia, 'best')
+                      size: getMp4ModeSize(analyzedMedia, videoDownloadMode, 'best', modeAvailability)
                     },
                     ...mp4Qualities.map((q) => ({
                       id: q,
                       title: q,
-                      sub: getQualitySubLabel(q),
-                      size: estimateMp4QualitySize(analyzedMedia, q)
+                      sub: modeAvailability.entries.get(q)?.status === 'provisional'
+                        ? 'Checked after download'
+                        : getQualitySubLabel(q),
+                      size: getMp4ModeSize(analyzedMedia, videoDownloadMode, q, modeAvailability)
                     }))
                   ].map((q) => {
                     const isSelected = selectedVideoQuality === q.id
@@ -1458,6 +1472,9 @@ export default function DownloaderPage() {
                   })
                 )}
               </div>
+              {isMp4Active && !resolvedModeQuality && (
+                <p className="text-xs text-text-muted" role="status">Select a resolution for this mode.</p>
+              )}
             </div>
 
             {/* 4. Audio Bitrate (for MP3) - Visually isolated when MP4 is selected (Step 04) */}
@@ -1563,7 +1580,7 @@ export default function DownloaderPage() {
               isSubmittingDownload ||
               isCheckingDuplicate ||
               isDuplicate ||
-              (selectedFormat === 'mp4' && !mp4Available) ||
+              (selectedFormat === 'mp4' && !resolvedModeQuality) ||
               (selectedFormat === 'mp3' && !mp3Available)
             }
             className="w-full py-4 rounded-2xl font-black text-sm lg:text-base tracking-wide theme-accent-gradient text-on-gradient theme-accent-glow theme-accent-hover-glow hover:scale-[1.01] active:scale-[0.99] transition-all flex items-center justify-center gap-2.5 cursor-pointer mt-1 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:scale-100 disabled:shadow-none"

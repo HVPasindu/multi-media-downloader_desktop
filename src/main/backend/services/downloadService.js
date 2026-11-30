@@ -47,7 +47,7 @@ import {
   resolveCtrlBreakHelperPath
 } from './processInterruptionService.js'
 import { isEditingJob, normalizeVideoDownloadMode } from './videoCompatibility/videoDownloadMode.js'
-import { selectEditingFormat } from './videoCompatibility/compatibleFormatSelector.js'
+import { isExactEditingSelector, selectEditingFormat } from './videoCompatibility/compatibleFormatSelector.js'
 import {
   convertEditingSource,
   editingProbeArgs,
@@ -355,8 +355,8 @@ export function buildYtDlpArgs({
     }
 
     const height = Number.parseInt(quality, 10)
-    if (videoDownloadMode === 'editing' && !mp4FormatSelector) {
-      throw new DownloadError(DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE)
+    if (videoDownloadMode === 'editing' && !isExactEditingSelector(mp4FormatSelector)) {
+      throw new DownloadError(DOWNLOAD_ERROR_CODES.EDITING_PLAN_INVALID)
     }
 
     // Prefer the exact MP4 source formats selected
@@ -584,10 +584,10 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
           if (cleanLine.startsWith(fileMarker)) {
             finalFilePath = cleanLine.slice(fileMarker.length).trim()
 
-            console.log('[yt-dlp] Final file:', finalFilePath)
+            if (!options.editingAcquisition) console.log('[yt-dlp] Final file:', finalFilePath)
           } else {
             // Print the yt-dlp output
-            console.log('[yt-dlp]', cleanLine)
+            if (!options.editingAcquisition) console.log('[yt-dlp]', cleanLine)
 
             // Forward structured output lines to the caller
             if (typeof onOutputLine === 'function') {
@@ -633,7 +633,7 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
           if (options.localConversion) return
           errorOutput = (errorOutput + text).slice(-2000)
 
-          console.error('[yt-dlp]', text.trimEnd())
+          if (!options.editingAcquisition) console.error('[yt-dlp]', text.trimEnd())
         })
 
         // Handle failure to start yt-dlp
@@ -663,6 +663,10 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
             return
           }
           const classified = classifyDownloadError(error, { target: 'yt-dlp' })
+          if (options.editingAcquisition) {
+            settleReject(new DownloadError(classified.code))
+            return
+          }
           settleReject(new DownloadError(classified.code, classified.message, { cause: error }))
         })
 
@@ -719,6 +723,15 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
             target: 'yt-dlp',
             stderr: errorOutput
           })
+
+          if (options.editingAcquisition) {
+            const code = classified.code === DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE
+              ? DOWNLOAD_ERROR_CODES.EDITING_SOURCE_UNAVAILABLE
+              : classified.code
+            console.warn('[download] Editing acquisition failed', { jobId: options.jobId, code, exitCode })
+            settleReject(new DownloadError(code))
+            return
+          }
 
           settleReject(
             new DownloadError(classified.code, classified.message, {
@@ -1299,9 +1312,13 @@ export async function prepareDownloadJobExecution(jobId) {
   })
 
   const editingSource = existingValidFile ? null : await getRecoverableEditingSource(job, downloadPath)
+  let editingTools
   if (mode === 'editing') {
     if (editingSource || existingValidFile) validateMediaUrlSyntax(media.source_url)
-    else await validateMediaUrl(media.source_url)
+    else {
+      await validateMediaUrl(media.source_url)
+      editingTools = await resolveEditingAcquisitionTools()
+    }
   }
 
   // Select exact MP4 video and audio source formats
@@ -1355,17 +1372,9 @@ export async function prepareDownloadJobExecution(jobId) {
   let jsRuntimeOption
   let ffmpegLocation
   if (mode === 'editing') {
-    downloadExecutable = await requireEditingExecutable(
-      await resolveYtDlpPath(), DOWNLOAD_ERROR_CODES.YT_DLP_NOT_FOUND
-    )
-    const runtime = await requireEditingExecutable(
-      await resolveJavaScriptRuntimePath(), DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE
-    )
-    const ffmpeg = await requireEditingExecutable(
-      await resolveFFmpegPath(), DOWNLOAD_ERROR_CODES.FFMPEG_NOT_FOUND
-    )
-    jsRuntimeOption = 'node:' + runtime
-    ffmpegLocation = dirname(ffmpeg)
+    downloadExecutable = editingTools.ytDlp
+    jsRuntimeOption = 'node:' + editingTools.runtime
+    ffmpegLocation = dirname(editingTools.ffmpeg)
   } else {
     jsRuntimeOption = await resolveJavaScriptRuntimeOption()
     ffmpegLocation = await resolveFFmpegLocationDirectory()
@@ -1395,6 +1404,25 @@ export async function prepareDownloadJobExecution(jobId) {
     existingValidFile,
     editingPlan
   }
+}
+
+async function resolveEditingAcquisitionTools() {
+  const runtime = await requireEditingExecutable(
+    await resolveJavaScriptRuntimePath(), DOWNLOAD_ERROR_CODES.JAVASCRIPT_RUNTIME_NOT_FOUND
+  )
+  const ytDlp = await requireEditingExecutable(
+    await resolveYtDlpPath(), DOWNLOAD_ERROR_CODES.YT_DLP_NOT_FOUND,
+    'The bundled yt-dlp executable is missing or invalid. Verify the application binaries.'
+  )
+  const ffmpeg = await requireEditingExecutable(
+    await resolveFFmpegPath(), DOWNLOAD_ERROR_CODES.FFMPEG_NOT_FOUND,
+    'The bundled FFmpeg executable is missing or invalid. Verify the application binaries.'
+  )
+  await requireEditingExecutable(
+    await resolveFFprobePath(), DOWNLOAD_ERROR_CODES.FFPROBE_NOT_FOUND,
+    'The bundled FFprobe executable is missing or invalid. Verify the application binaries.'
+  )
+  return { runtime, ytDlp, ffmpeg }
 }
 
 export async function verifyDownloadedFile(finalFilePath, options = {}) {
@@ -2328,6 +2356,7 @@ export async function executeDownloadJob(jobId, options = {}) {
       {
         jobId,
         managedByJobExecutor: true,
+        editingAcquisition: editing,
         ...(execution.downloadExecutable ? { executablePath: execution.downloadExecutable } : {})
       }
     )
@@ -2354,6 +2383,7 @@ export async function executeDownloadJob(jobId, options = {}) {
 
     // 8. Verify final path
     if (!result.finalFilePath) {
+      if (editing) throw new DownloadError(DOWNLOAD_ERROR_CODES.EDITING_SOURCE_UNAVAILABLE)
       throw new DownloadError(
         DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED,
         'yt-dlp did not return a final file path'
@@ -2396,7 +2426,13 @@ export async function executeDownloadJob(jobId, options = {}) {
             reserveEditingFinalization()
           }
         }
-      )
+      ).catch((error) => {
+        if (error.code === 'EEXIST') {
+          throw new DownloadError(DOWNLOAD_ERROR_CODES.EDITING_PUBLICATION_FAILED,
+            'An existing file occupies the output path. It was preserved.')
+        }
+        throw error
+      })
       outputProfile.width = converted.width
       finalFilePath = converted.filePath
       result.finalFilePath = converted.filePath
