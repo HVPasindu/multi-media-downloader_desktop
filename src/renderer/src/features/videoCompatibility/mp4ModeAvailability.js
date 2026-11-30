@@ -22,8 +22,9 @@ export function resolveModeQuality(selection, qualities) {
 export function getMp4ModeSize(media, mode, quality, availability) {
   if (mode === 'original') return estimateMp4QualitySize(media, quality)
   const requested = resolveModeQuality(quality, availability.qualities)
-  const bytes = availability.entries.get(requested)?.sourceBytes
-  return Number.isFinite(bytes) && bytes > 0
-    ? 'Transfer ~' + formatBytes(bytes)
+  const entry = availability.entries.get(requested)
+  const bytes = entry?.sourceBytes
+  return Number.isSafeInteger(bytes) && bytes > 0
+    ? 'Transfer ' + (entry.sourceBytesIsEstimate === false ? '' : '~') + formatBytes(bytes)
     : 'Transfer size unavailable'
 }

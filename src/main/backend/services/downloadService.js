@@ -51,6 +51,8 @@ import { isExactEditingSelector, selectEditingFormat } from './videoCompatibilit
 import { inspectEngineDiagnostics } from './mediaEngineCompatibility.js'
 import {
   convertEditingSource,
+  isVerifiedEditingPublication,
+  timeEditingStage,
   editingProbeArgs,
   findEditingSource,
   getRecoverableEditingSource,
@@ -497,6 +499,7 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
           const existingEntry = activeDownloadProcesses.get(options.jobId)
           if (existingEntry) {
             processEntry.executionToken = existingEntry.executionToken
+            processEntry.editingProcessing = existingEntry.editingProcessing
             processEntry.cancelRequested = Boolean(existingEntry.cancelRequested)
             processEntry.pauseRequested = Boolean(existingEntry.pauseRequested)
             processEntry.shutdownRequested = Boolean(existingEntry.shutdownRequested)
@@ -575,7 +578,10 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
             return
           }
 
-          if (options.localConversion) return
+          if (options.localConversion) {
+            onOutputLine?.(cleanLine)
+            return
+          }
 
           if (
             cleanLine.includes('APPLAN2_POSTPROCESS:{"status": "started"}') ||
@@ -1680,6 +1686,11 @@ export async function verifyFinalMediaContent(filePath, expectedFormat, options 
   return true
 }
 
+export function getEditingProcessing(job) {
+  if (job.status !== 'downloading' || !isEditingJob(job)) return null
+  return activeDownloadProcesses.get(job.id)?.editingProcessing?.current ?? null
+}
+
 //save download file in downloadfile table
 export async function saveDownloadedFile(
   jobId,
@@ -1873,6 +1884,14 @@ export async function executeDownloadJob(jobId, options = {}) {
 
   // Main download lifecycle variables
   const editing = isEditingJob(claimedJob)
+  const timingObserver = editing && executionHooksForTesting?.onEditingTiming
+  const timeStage = (stage, action) => timeEditingStage(timingObserver, stage, action)
+  if (editing) startupEntry.editingProcessing = { current: null }
+  const reportEditingStage = (stage, percent = null) => {
+    if (activeDownloadProcesses.get(jobId)?.executionToken === startupEntry.executionToken) {
+      startupEntry.editingProcessing.current = { stage, percent }
+    }
+  }
   const outputProfile = { videoDownloadMode: claimedJob.video_download_mode, quality: claimedJob.quality }
   const checkEditingInterruption = () => {
     const entry = activeDownloadProcesses.get(jobId)
@@ -2193,7 +2212,10 @@ export async function executeDownloadJob(jobId, options = {}) {
 
     // Step 04.38 - Adopt pre-existing valid output file if application previously stopped after yt-dlp moved file
     if (execution.existingValidFile) {
-      if (editing) reserveEditingFinalization()
+      if (editing) {
+        reserveEditingFinalization()
+        reportEditingStage('verifying')
+      }
       let candidateVerified = null
       try {
         candidateVerified = await verifyDownloadedFile(execution.existingValidFile, {
@@ -2236,6 +2258,7 @@ export async function executeDownloadJob(jobId, options = {}) {
         )
         let completionResult
         try {
+          if (editing) reportEditingStage('saving')
           completionResult = await withCompletionWriteLock(async () => {
             return await getDatabase().transaction(
               { type: Transaction.TYPES.IMMEDIATE },
@@ -2289,6 +2312,8 @@ export async function executeDownloadJob(jobId, options = {}) {
     const streamTracker = createMultiStreamProgressTracker()
 
     // 6. Execute yt-dlp with MP3 and MP4 callbacks
+    const acquisitionStarted = timingObserver ? performance.now() : null
+    let mergeStarted = null
     const result = execution.editingSource ? { finalFilePath: execution.editingSource.path } : await runYtDlp(
       execution.args,
 
@@ -2308,6 +2333,13 @@ export async function executeDownloadJob(jobId, options = {}) {
       // Structured output callback for both MP3 and MP4
       (line) => {
         const snapshot = streamTracker.consumeLine(line)
+
+        if (editing && startupEntry.editingProcessing.current?.stage !== 'merging' &&
+            ((snapshot?.postprocess?.status === 'started' && /^(?:FFmpeg)?Merger$/i.test(snapshot.postprocess.postprocessor)) ||
+             line.startsWith('[Merger]'))) {
+          reportEditingStage('merging')
+          if (timingObserver) mergeStarted = performance.now()
+        }
 
         if (!snapshot) {
           return
@@ -2362,6 +2394,12 @@ export async function executeDownloadJob(jobId, options = {}) {
 
     if (editing) {
       reserveEditingFinalization()
+      if (timingObserver && !execution.editingSource) {
+        const finished = performance.now()
+        timingObserver('acquisition', (mergeStarted ?? finished) - acquisitionStarted)
+        if (mergeStarted !== null) timingObserver('merge', finished - mergeStarted)
+      }
+      reportEditingStage('preparing')
       scheduleOverallProgress(99)
     }
 
@@ -2374,7 +2412,7 @@ export async function executeDownloadJob(jobId, options = {}) {
     )
 
     // Wait until all progress and byte writes finish
-    await progressWriteChain
+    await timeStage('progress_flush', () => progressWriteChain)
 
     if (progressWriteError) {
       throw progressWriteError
@@ -2391,8 +2429,9 @@ export async function executeDownloadJob(jobId, options = {}) {
 
     finalFilePath = result.finalFilePath
 
+    let editingVerification = null
     if (editing) {
-      const source = await findEditingSource(execution.tempPath, jobId)
+      const source = await timeStage('discovery', () => findEditingSource(execution.tempPath, jobId))
       if (!source || source.path.toLowerCase() !== finalFilePath.toLowerCase()) {
         throw new DownloadError(DOWNLOAD_ERROR_CODES.EDITING_PROFILE_UNAVAILABLE)
       }
@@ -2415,11 +2454,13 @@ export async function executeDownloadJob(jobId, options = {}) {
             if (!disk.sufficient) throw new DownloadError(DOWNLOAD_ERROR_CODES.DISK_FULL)
           },
           assertActive: checkEditingInterruption,
-          run: async (args) => {
+          onStage: reportEditingStage,
+          onTiming: timingObserver,
+          run: async (args, onProgress) => {
             const executablePath = await requireEditingExecutable(
               await resolveFFmpegPath(), DOWNLOAD_ERROR_CODES.FFMPEG_NOT_FOUND
             )
-            await runManagedMediaProcess(args, null, null, {
+            await runManagedMediaProcess(args, null, onProgress, {
               jobId, managedByJobExecutor: true, localConversion: true, executablePath
             })
             reserveEditingFinalization()
@@ -2433,6 +2474,7 @@ export async function executeDownloadJob(jobId, options = {}) {
         throw error
       })
       outputProfile.width = converted.width
+      editingVerification = converted.verification
       finalFilePath = converted.filePath
       result.finalFilePath = converted.filePath
     }
@@ -2440,11 +2482,11 @@ export async function executeDownloadJob(jobId, options = {}) {
     // Verify final media file outside any transaction to avoid holding database locks during ffprobe
     let verifiedFile
     try {
-      verifiedFile = await verifyDownloadedFile(finalFilePath, {
+      verifiedFile = await timeStage('output_file_safety', () => verifyDownloadedFile(finalFilePath, {
         downloadPath: execution.downloadPath,
         jobId,
         expectedFormat: claimedJob.output_format
-      })
+      }))
       const fileFormat = extname(verifiedFile.filePath).slice(1).toLowerCase()
 
       if (fileFormat !== claimedJob.output_format) {
@@ -2454,7 +2496,14 @@ export async function executeDownloadJob(jobId, options = {}) {
         )
       }
 
-      await verifyFinalMediaContent(verifiedFile.filePath, claimedJob.output_format, outputProfile)
+      await timeStage('final_verification', async () => {
+        if (!editingVerification) {
+          await verifyFinalMediaContent(verifiedFile.filePath, claimedJob.output_format, outputProfile)
+        } else if (!await isVerifiedEditingPublication(editingVerification, verifiedFile.filePath,
+          Number.parseInt(claimedJob.quality, 10), outputProfile.width)) {
+          throw new DownloadError(DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED)
+        }
+      })
       if (editing) checkEditingInterruption()
     } catch (verifyErr) {
       verificationFailed = !editing && verifyErr?.code === DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED
@@ -2467,14 +2516,25 @@ export async function executeDownloadJob(jobId, options = {}) {
     let savedFile = null
     let completedJob = null
 
+    if (editing) reportEditingStage('saving')
+
     while (completionAttempt < MAX_COMPLETION_RETRIES) {
       completionAttempt += 1
 
       try {
+        const lockStarted = timingObserver ? performance.now() : null
         const completionResult = await withCompletionWriteLock(async () => {
-          return await getDatabase().transaction(
+          if (timingObserver) timingObserver('completion_lock_wait', performance.now() - lockStarted)
+          return await timeStage('completion_transaction', () => getDatabase().transaction(
             { type: Transaction.TYPES.IMMEDIATE },
             async (transaction) => {
+              if (editingVerification) {
+                if (!await isVerifiedEditingPublication(editingVerification, verifiedFile.filePath,
+                  Number.parseInt(claimedJob.quality, 10), outputProfile.width)) {
+                  throw new DownloadError(DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED)
+                }
+                checkEditingInterruption()
+              }
               // Save the downloaded file record (using preVerifiedFile to avoid re-running ffprobe)
               const saved = await saveDownloadedFile(
                 jobId,
@@ -2495,7 +2555,7 @@ export async function executeDownloadJob(jobId, options = {}) {
                 completedJob: completed
               }
             }
-          )
+          ))
         })
 
         savedFile = completionResult.savedFile
@@ -2533,7 +2593,7 @@ export async function executeDownloadJob(jobId, options = {}) {
 
     // Safely clean up job-owned temporary workspace after successful completion
     try {
-      await cleanupJobTemporaryFiles(jobId, execution.downloadPath)
+      await timeStage('cleanup', () => cleanupJobTemporaryFiles(jobId, execution.downloadPath))
     } catch (cleanupError) {
       console.warn(
         `[download] Failed to clean temporary workspace for completed job ${jobId}:`,

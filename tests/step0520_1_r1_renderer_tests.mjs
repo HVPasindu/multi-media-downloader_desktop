@@ -10,9 +10,12 @@ import {
   waitForDom
 } from './helpers/step0514RendererHarness.mjs'
 
+let rendererEnv
+test.after(() => rendererEnv?.window.close())
+
 test('R1-018,019,035 actual Downloader controls use mode-specific plans', async (t) => {
   t.mock.method(globalThis, 'fetch', () => { throw Error('Unexpected network request') })
-  const env = await setupRendererTestEnvironment()
+  const env = rendererEnv = await setupRendererTestEnvironment()
   const { default: DownloaderPage } = await import('../src/renderer/src/pages/DownloaderPage.jsx')
   const { MemoryRouter } = await import('react-router-dom')
   const sourceUrl = 'https://www.youtube.com/watch?v=fixture_r1A'
@@ -38,7 +41,6 @@ test('R1-018,019,035 actual Downloader controls use mode-specific plans', async 
   t.after(async () => {
     await unmountStrict(env, root)
     env.clearTrackedTimers()
-    env.window.close()
   })
   const button = (title) => [...container.querySelectorAll('button')].find((node) =>
     node.textContent.trim() === title || node.firstElementChild?.textContent.trim() === title
@@ -76,4 +78,53 @@ test('R1-018,019,035 actual Downloader controls use mode-specific plans', async 
   )
   await clickElement(env, mp3)
   assert.equal(mode('editing'), null)
+})
+
+test('R3-PROG-008–012 Recent Downloads and Downloads share processing and actions', async (t) => {
+  t.mock.method(globalThis, 'fetch', () => { throw Error('Unexpected network request') })
+  const env = rendererEnv = await setupRendererTestEnvironment()
+  const { default: DownloaderPage } = await import('../src/renderer/src/pages/DownloaderPage.jsx')
+  const { default: DownloadsPage } = await import('../src/renderer/src/pages/DownloadsPage.jsx')
+  const { MemoryRouter } = await import('react-router-dom')
+  const edited = {
+    id: 91, status: 'downloading', output_format: 'mp4', video_download_mode: 'editing', quality: '360p',
+    progress: 99, total_bytes: 1048576, downloaded_bytes: 1048576,
+    processing: { stage: 'converting_video', percent: 65 },
+    media: { id: 1, title: 'Editing fixture', platform: 'youtube' }
+  }
+  const transferring = { ...edited, id: 92, video_download_mode: 'original', progress: 35, processing: null,
+    downloaded_bytes: 524288, media: { id: 2, title: 'Transfer fixture', platform: 'youtube' } }
+  const bridge = createMockWindowApi({ jobs: [edited, transferring] })
+  env.window.api = bridge.api
+  try {
+    for (const Page of [DownloaderPage, DownloadsPage]) {
+      const { root, container } = await renderStrict(env,
+        env.React.createElement(MemoryRouter, null, env.React.createElement(Page)))
+      try {
+        const meter = await waitForDom(env, () => container.querySelector('progress[aria-label="Converting video"]'))
+        assert.equal(meter.value, 65)
+        assert.match(meter.parentElement.textContent, /Download finished.*1 MB/)
+        assert.match(meter.parentElement.textContent, /Converting video.*65%/)
+        assert.doesNotMatch(meter.parentElement.textContent, /99%|Estimated time/)
+        assert.equal(container.querySelectorAll('button[title="Pause download"]').length, 1)
+        assert.equal(container.querySelectorAll('button[title="Cancel download"]').length, 2)
+        if (Page === DownloaderPage) {
+          const started = performance.now()
+          bridge.state.jobs[0] = { ...edited, status: 'completed', progress: 100, processing: null,
+            file: { file_size: 2097152 } }
+          await waitForDom(env, () => {
+            assert.ok(!container.contains(meter), 'Recent Downloads has observed completion')
+            assert.match(container.textContent, /2 MB/, 'Recent Downloads displays final file size')
+            return true
+          }, { timeoutMs: 6000 })
+          console.log(JSON.stringify({ stage: 'renderer_completion_observation', ms: Math.round(performance.now() - started) }))
+          bridge.state.jobs[0] = edited
+        }
+      } finally {
+        await unmountStrict(env, root)
+      }
+    }
+  } finally {
+    env.clearTrackedTimers()
+  }
 })

@@ -7,6 +7,11 @@ const SDR_OR_UNKNOWN = new Set(['', 'sdr', 'unknown', 'unspecified'])
 const EDITING_SOURCES = Symbol('editingSources')
 const EXACT_EDITING_SELECTOR =
   /^(b|bv|ba|all)\[format_id=([A-Za-z0-9][A-Za-z0-9_-]{0,79})\]$|^(\d{1,80})$/
+const safeBytes = (value) => Number.isSafeInteger(value) && value > 0
+const diskSizeHint = (format) => {
+  const bytes = format.declaredSize === undefined ? format.fileSize : format.declaredSize
+  return safeBytes(bytes) ? bytes : 0
+}
 
 export function isExactEditingSelector(value) {
   if (typeof value !== 'string') return false
@@ -71,7 +76,12 @@ function findEditingFormat(formats, quality) {
       if (best && (score > best.score || (score === best.score && best.combined && !combined))) {
         continue
       }
-      const sourceBytes = (Number(video.fileSize) || 0) + (combined ? 0 : Number(track.fileSize) || 0)
+      const totalBytes = video.fileSize + (combined ? 0 : track.fileSize)
+      const sourceBytes = safeBytes(video.fileSize) && (combined || safeBytes(track.fileSize)) &&
+        safeBytes(totalBytes) ? totalBytes : null
+      // Transfer estimates are informative. Preserve the existing declared-size disk hint.
+      const requiredBytes = (diskSizeHint(video) + (combined ? 0 : diskSizeHint(track))) *
+        (combined ? 3 : 4)
       // The role-prefixed selectors require explicit codecs. When raw role evidence is
       // independent of codec metadata, use the unique exact ID and verify the local file.
       const exact = (role, formatId, uncertain) => (uncertain ? 'all' : role) + '[format_id=' + formatId + ']'
@@ -92,9 +102,9 @@ function findEditingFormat(formats, quality) {
         convertAudio: audioCodec !== 'aac',
         requiresInspection: true,
         provisional,
-        sourceBytes: sourceBytes > 0 && (combined || (Number(video.fileSize) > 0 && Number(track.fileSize) > 0))
-          ? sourceBytes : null,
-        estimatedRequiredBytes: sourceBytes ? Math.ceil(sourceBytes * (combined ? 3 : 4)) : null,
+        sourceBytes,
+        sourceBytesIsEstimate: sourceBytes === null ? null : Boolean(video.isApproximate || track.isApproximate),
+        estimatedRequiredBytes: safeBytes(requiredBytes) ? requiredBytes : null,
         score
       }
     }
@@ -111,7 +121,8 @@ export function addEditingAvailability(formats, sources) {
     return plan ? [{
       quality,
       status: plan.provisional ? 'provisional' : 'eligible',
-      sourceBytes: plan.sourceBytes
+      sourceBytes: plan.sourceBytes,
+      ...(plan.sourceBytes !== null ? { sourceBytesIsEstimate: plan.sourceBytesIsEstimate } : {})
     }] : []
   })
 }

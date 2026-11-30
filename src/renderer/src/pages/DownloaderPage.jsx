@@ -43,6 +43,7 @@ import {
 import { extractUrlFromDataTransfer, validateMediaUrlInput } from '../utils/mediaUrlInput'
 import { useDownloadDuplicateGuard } from '../hooks/useDownloadDuplicateGuard'
 import VideoCompatibilitySelector from '../features/videoCompatibility/VideoCompatibilitySelector'
+import EditingProcessingProgress from '../features/videoCompatibility/EditingProcessingProgress'
 import {
   getMp4ModeAvailability,
   getMp4ModeSize,
@@ -109,7 +110,7 @@ export default function DownloaderPage() {
   const inputRef = useRef(null)
   const activeRequestIdRef = useRef(0)
   const speedTrackerRef = useRef(new Map())
-  const isPollingRecentRef = useRef(false)
+  const recentRequestRef = useRef(null)
   const isSubmittingDownloadRef = useRef(false)
   const hasActiveRecentRef = useRef(false)
   const savedPreferencesRef = useRef({
@@ -658,11 +659,7 @@ export default function DownloaderPage() {
     }
   }
 
-  // Fetch recent downloads (Step 05.10)
-  const fetchRecentDownloads = useCallback(async () => {
-    if (isPollingRecentRef.current) return
-    isPollingRecentRef.current = true
-
+  const loadRecentDownloads = useCallback(async () => {
     try {
       const response = await listDownloads({ limit: 5 })
       if (response.ok && response.data?.success && Array.isArray(response.data.data)) {
@@ -681,10 +678,18 @@ export default function DownloaderPage() {
     } catch (err) {
       console.warn('Recent downloads polling error:', err)
     } finally {
-      isPollingRecentRef.current = false
       setIsLoadingRecent(false)
     }
   }, [])
+
+  const fetchRecentDownloads = useCallback(() => {
+    // A poll that shares the initial request still needs its active-job result
+    // before choosing the next polling delay.
+    recentRequestRef.current ??= loadRecentDownloads().finally(() => {
+      recentRequestRef.current = null
+    })
+    return recentRequestRef.current
+  }, [loadRecentDownloads])
 
   // Controlled live polling for Recent Downloads
   useEffect(() => {
@@ -1717,6 +1722,7 @@ export default function DownloaderPage() {
                           {isDownloading && item.speedText && item.speedText !== '—' && (
                             <span className="text-primary font-semibold">{item.speedText}</span>
                           )}
+                          {isCompleted && item.fileBytes > 0 && <span>{item.fileSize}</span>}
                           {isInterrupted && (
                             <span className="text-amber-400 font-semibold">0 KB/s</span>
                           )}
@@ -1726,7 +1732,8 @@ export default function DownloaderPage() {
                         </div>
 
                         {/* Downloading, Paused, Interrupted & Resuming state: active progress bar */}
-                        {showProgress && (
+                        {item.processing && <EditingProcessingProgress processing={item.processing} />}
+                        {showProgress && !item.processing && (
                           <div className="mt-1.5 flex flex-col gap-1">
                             <div className="flex items-center justify-between text-[10px]">
                               <span className="text-text-muted">
@@ -1810,19 +1817,21 @@ export default function DownloaderPage() {
                         {/* Downloading: Pause + Cancel */}
                         {isDownloading && (
                           <>
-                            <button
-                              type="button"
-                              onClick={() => handlePauseJob(item.id)}
-                              disabled={pausingJobId === item.id || cancellingJobId === item.id}
-                              className="w-8 h-8 rounded-lg bg-background/80 hover:bg-surface-elevated border border-primary/20 hover:border-primary/40 text-text-muted hover:text-text flex items-center justify-center transition-all cursor-pointer shadow-sm disabled:opacity-40 disabled:cursor-not-allowed"
-                              title="Pause download"
-                            >
-                              {pausingJobId === item.id ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin text-primary" />
-                              ) : (
-                                <Pause className="w-3.5 h-3.5" />
-                              )}
-                            </button>
+                            {!item.processing && (
+                              <button
+                                type="button"
+                                onClick={() => handlePauseJob(item.id)}
+                                disabled={pausingJobId === item.id || cancellingJobId === item.id}
+                                className="w-8 h-8 rounded-lg bg-background/80 hover:bg-surface-elevated border border-primary/20 hover:border-primary/40 text-text-muted hover:text-text flex items-center justify-center transition-all cursor-pointer shadow-sm disabled:opacity-40 disabled:cursor-not-allowed"
+                                title="Pause download"
+                              >
+                                {pausingJobId === item.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin text-primary" />
+                                ) : (
+                                  <Pause className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => handleCancelJob(item.id)}

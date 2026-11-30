@@ -26,6 +26,9 @@ const tools = Object.fromEntries(['node', 'yt-dlp', 'ffmpeg', 'ffprobe']
   .map((tool) => [tool, resolve(root, 'resources/bin/win32-x64', tool + '.exe')]))
 const runtime = {
   sequelize, workspace, tools, missing: null, calls: [], rejectAcquisition: false, badOutput: false,
+  probes: [],
+  fixtureWidth: 640,
+  fixtureHeight: 360,
   spawn(helper, args) {
     assert.equal(helper, 'fixture-helper')
     assert.equal(args[0], 'spawn')
@@ -51,6 +54,12 @@ const runtime = {
           child.stdout.write('[download] 100% APPLAN2_PROGRESS:' + JSON.stringify({
             status: 'finished', filename: output, downloaded_bytes: 45000, total_bytes: 45000
           }) + '\n')
+          if (args[args.indexOf('-f') + 1].includes('+')) {
+            child.stdout.write('APPLAN2_POSTPROCESS:{"status":"started","postprocessor":"Merger"}\n')
+            const id = Number(jobMarker.slice(5, -1))
+            assert.deepEqual(service.getEditingProcessing({ id, status: 'downloading', output_format: 'mp4',
+              video_download_mode: 'editing' }), { stage: 'merging', percent: null })
+          }
           child.stdout.write('APPLAN2_FINAL_FILE:' + output + '\n')
         } else {
           assert.equal(args[1], tools.ffmpeg)
@@ -58,6 +67,14 @@ const runtime = {
           assert.equal(args[args.indexOf('-c:a') + 1], 'copy')
           await copyFile(compatible, args.at(-1), 1)
           const job = await sequelize.models.DownloadJob.findOne({ where: { status: 'downloading' } })
+          assert.ok(args.includes('-progress'))
+          child.stdout.write('out_time_')
+          child.stdout.write('us=650000\r\nprogress=continue\r\n')
+          assert.deepEqual(service.getEditingProcessing(job), { stage: 'converting_video', percent: 65 })
+          const polling = await invoke(controller.listDownloadJobsController, null, { query: {} })
+          const visible = polling.data.data.find((entry) => entry.id === job.id)
+          assert.deepEqual(visible.processing, { stage: 'converting_video', percent: 65 })
+          assert.equal(visible.downloaded_bytes, 45000)
           assert.equal(job.progress, 99)
           assert.equal(job.downloaded_bytes, 45000)
           assert.equal(await sequelize.models.DownloadFile.count({ where: { download_job_id: job.id } }), 0)
@@ -72,14 +89,15 @@ const runtime = {
   },
   async probe(exe, args) {
     assert.equal(exe, tools.ffprobe)
+    runtime.probes.push(basename(args.at(-1)))
     assert.ok((await stat(args.at(-1))).size > 0)
     const converted = !basename(args.at(-1)).startsWith('acquired ') ||
       !args.at(-1).includes('.applan2-partial-downloads')
     return { stdout: JSON.stringify({
-      format: { format_name: 'mov,mp4' },
+      format: { format_name: 'mov,mp4', duration: '1.0' },
       streams: [
         { index: 0, codec_type: 'video', codec_name: converted && !runtime.badOutput ? 'h264' : 'av1',
-          profile: 'High', width: 640, height: 360, pix_fmt: 'yuv420p' },
+          profile: 'High', width: runtime.fixtureWidth, height: runtime.fixtureHeight, pix_fmt: 'yuv420p' },
         { index: 1, codec_type: 'audio', codec_name: 'aac', profile: 'LC' }
       ]
     }) }
@@ -142,8 +160,8 @@ test('R1-001–009 raw analysis supports exact known and provisional plans', () 
   const analysis = parsed([picture(), sound(), combined()])
   assert.deepEqual(analysis.availableFormats.mp4Qualities, ['720p', '360p'])
   assert.deepEqual(analysis.availableFormats.editingMp4, [
-    { quality: '720p', status: 'eligible', sourceBytes: 90000 },
-    { quality: '360p', status: 'provisional', sourceBytes: 45000 }
+    { quality: '720p', status: 'eligible', sourceBytes: 90000, sourceBytesIsEstimate: false },
+    { quality: '360p', status: 'provisional', sourceBytes: 45000, sourceBytesIsEstimate: false }
   ])
   assert.equal(choose(analysis, '720p').selector, 'b[format_id=22]')
   assert.equal(choose(analysis, '720p').convertVideo, false)
@@ -196,14 +214,14 @@ test('R1-016–019 public capability payload gates Best and explicit choices', (
   assert.equal(resolveModeQuality('best', original.qualities), '720p')
   assert.equal(resolveModeQuality('720p', editing.qualities), null)
   assert.equal(resolveModeQuality('360p', editing.qualities), '360p')
-  assert.equal(getMp4ModeSize(publicAnalysis, 'editing', 'best', editing), 'Transfer ~43.9 KB')
+  assert.equal(getMp4ModeSize(publicAnalysis, 'editing', 'best', editing), 'Transfer 43.9 KB')
   assert.equal(getMp4ModeAvailability({}, 'editing').known, false)
   for (const quality of editing.qualities) assert.equal(choose(analysis, quality).height, 360)
 })
 
-async function invoke(handler, body) {
+async function invoke(handler, body, request = {}) {
   const res = { status(code) { this.code = code; return this }, json(data) { return { code: this.code, data } } }
-  return handler({ body }, res, (error) => { throw error })
+  return handler({ body, ...request }, res, (error) => { throw error })
 }
 
 test('R1-020–031,036 actual controller, production preparation, and process-mocked dispatch', async (t) => {
@@ -215,6 +233,7 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
     return [{ address: '93.184.216.34', family: 4 }]
   })
   t.after(async () => {
+    service.resetExecutionHooksForTesting()
     analyzer.resetAnalyzerForTesting()
     cleanup.resetCleanupHandlerForTesting()
     queue.resetQueueForTesting()
@@ -275,7 +294,10 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
     }), { code: 'EDITING_PLAN_INVALID' })
   }
 
+  const timings = new Map()
+  service.setExecutionHooksForTesting({ onEditingTiming: (stage, elapsed) => timings.set(stage, elapsed) })
   const result = await service.executeDownloadJob(id)
+  service.resetExecutionHooksForTesting()
   assert.equal(runtime.doubleError, undefined)
   assert.deepEqual(runtime.calls.map((call) => call[1]), [tools['yt-dlp'], tools.ffmpeg])
   assert.deepEqual(runtime.calls[0].slice(2), job.args)
@@ -284,6 +306,13 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
   assert.equal(result.job.downloaded_bytes, 45000)
   assert.equal(result.job.progress, 100)
   assert.equal((await stat(result.file.file_path)).size, (await stat(compatible)).size)
+  assert.equal(runtime.probes.length, 2)
+  assert.equal(service.getEditingProcessing({ id, status: 'downloading', output_format: 'mp4', video_download_mode: 'editing' }), null)
+  for (const stage of ['acquisition', 'merge', 'progress_flush', 'discovery', 'source_probe', 'disk_preflight',
+    'converting_video', 'output_probe', 'publication', 'output_file_safety', 'final_verification',
+    'completion_lock_wait', 'completion_transaction', 'cleanup']) {
+    assert.ok(timings.get(stage) >= 0, stage)
+  }
 
   const bad = await create(body)
   runtime.badOutput = true
@@ -335,12 +364,14 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
   })
 
   await t.test('R2-MP-001–015 production preparation shares mode contracts across enabled providers', async () => {
-    for (const [host, platform, width, height, id] of [
-      ['youtube.com', 'youtube', 1280, 720, '22'],
-      ['facebook.com', 'facebook', 854, 480, 'sd'],
-      ['instagram.com', 'instagram', 720, 1280, 'dash_1'],
-      ['tiktok.com', 'tiktok', 540, 960, 'h264_540p'],
-      ['x.com', 'twitter', 960, 540, 'hls-1100']
+    runtime.rejectAcquisition = false
+    runtime.solverWarning = null
+    for (const [host, platform, width, height, id, evidence, bytes, estimated] of [
+      ['youtube.com', 'youtube', 1280, 720, '22', { filesize: 90000 }, 90000, false],
+      ['facebook.com', 'facebook', 854, 480, 'sd', { filesize: undefined, tbr: 640 }, 80000, true],
+      ['instagram.com', 'instagram', 606, 1078, 'dash_1', { filesize: undefined, vbr: 800, abr: 128 }, 116000, true],
+      ['tiktok.com', 'tiktok', 540, 960, 'h264_540p', { filesize: undefined, filesize_approx: 91500 }, 91500, true],
+      ['x.com', 'twitter', 960, 540, 'hls-1100', { filesize: undefined, protocol: 'm3u8_native', tbr: 1100 }, 137500, true]
     ]) {
       expectedHostname = host
       const url = 'https://' + host + '/offline-r2-preparation'
@@ -348,7 +379,7 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
       const item = await MediaItem.create({ source_url: url, platform, title: 'Offline fixture' })
       analyzer.setAnalyzerForTesting(async (requestUrl) => {
         assert.equal(requestUrl, url)
-        return analyzer.parseMediaMetadata(raw([combined({ width, height, format_id: id })]), platform, url)
+        return analyzer.parseMediaMetadata(raw([combined({ width, height, format_id: id, ...evidence })]), platform, url)
       })
       for (const mode of ['editing', 'original', 'mp3']) {
         const job = await service.createDownloadJob({
@@ -364,6 +395,13 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
         assert.equal(selector, mode === 'editing' ? 'b[format_id=' + id + ']' : mode === 'original' ? id : 'ba')
         if (mode === 'editing') {
           assert.deepEqual([result.editingPlan.width, result.editingPlan.height], [width, height])
+          assert.deepEqual([result.editingPlan.sourceBytes, result.editingPlan.sourceBytesIsEstimate], [bytes, estimated])
+          runtime.fixtureWidth = width
+          runtime.fixtureHeight = height
+          const completed = await service.executeDownloadJob(job.id)
+          assert.equal(completed.job.status, 'completed')
+          assert.equal(completed.job.video_download_mode, 'editing')
+          assert.equal(completed.job.downloaded_bytes, 45000)
         }
       }
     }

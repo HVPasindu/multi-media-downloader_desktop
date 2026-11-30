@@ -1,5 +1,6 @@
 import {
   createDownloadJob,
+  getEditingProcessing,
   markDownloadJobFailed,
   SUPPORTED_MP3_BITRATES
 } from '../services/downloadService.js'
@@ -40,6 +41,11 @@ function readVideoMode(outputFormat, mode, res) {
   } catch (error) {
     return { errorResponse: res.status(400).json({ success: false, message: error.message }) }
   }
+}
+
+function withEditingProcessing(job) {
+  const processing = getEditingProcessing(job)
+  return processing ? { ...job, processing } : job
 }
 
 export async function createDownloadJobController(req, res, next) {
@@ -380,7 +386,7 @@ export async function getDownloadJobController(req, res, next) {
     // 5. Return the download details
     return res.status(200).json({
       success: true,
-      data: details
+      data: { ...details, job: withEditingProcessing(details.job) }
     })
   } catch (error) {
     next(error)
@@ -763,7 +769,7 @@ export async function listDownloadJobsController(req, res, next) {
     // 3. Return the download history preserving data array shape
     return res.status(200).json({
       success: true,
-      data: jobs,
+      data: jobs.map(withEditingProcessing),
       pagination
     })
   } catch (error) {

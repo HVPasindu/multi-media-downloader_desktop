@@ -977,7 +977,26 @@ export function parseMediaMetadata(metadata, platform, sourceUrl) {
     mp4Formats,
     audioFormats
   }
-  addEditingAvailability(availableFormats, normalizeEditingSources(validFormats, formatIdCounts))
+  const readSizeDuration = (value) => {
+    const numeric = typeof value === 'number' || (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value.trim()))
+    const seconds = numeric ? Number(value) : extractValidPositiveDuration(value)
+    return Number.isFinite(seconds) && seconds > 0 && seconds <= Number.MAX_SAFE_INTEGER ? seconds : null
+  }
+  const mediaDuration = readSizeDuration(metadata.durationSeconds) ??
+    readSizeDuration(metadata.duration) ?? readSizeDuration(metadata.duration_string)
+  addEditingAvailability(availableFormats, normalizeEditingSources(validFormats, formatIdCounts, (format, role) => {
+    const url = format.url
+    const urlMetadata = typeof url === 'string' && url.length <= 8192 &&
+      /^https:\/\/(?:[a-z\d-]+\.)*(?:fbcdn\.net|cdninstagram\.com)\//i.test(url)
+      ? extractUrlMetadata(url) : null
+    return {
+      duration: readSizeDuration(format.duration) ?? readSizeDuration(format.duration_string) ??
+        readSizeDuration(urlMetadata?.durationSeconds) ?? mediaDuration,
+      // A URL hint can describe one track. For combined media require no component-only
+      // bitrate evidence and use the Meta resource's own encoded bitrate.
+      urlBitrate: role !== 'combined' || (!format.vbr && !format.abr) ? urlMetadata?.bitrateKbps : null
+    }
+  }))
 
   return {
     id: metadata.id.trim(),
