@@ -17,6 +17,8 @@ import {
   isPartialDownloadResumable
 } from './downloadCleanupService.js'
 import { withJobOperationLock } from './downloadJobOperationLock.js'
+import { canResumeEditingLocally } from './videoCompatibility/editingMedia.js'
+import { isEditingJob } from './videoCompatibility/videoDownloadMode.js'
 
 // Maximum number of download jobs running at once
 const MAX_CONCURRENT_DOWNLOADS = 2
@@ -732,11 +734,14 @@ export async function resumeDownloadJob(jobId, options = {}) {
       }
     }
 
-    // Network check
-    const isOnline =
-      typeof options?.isOnline === 'boolean'
+    const editingPath = isEditingJob(job)
+      ? await resolveValidatedDownloadPath(getDatabase().models.AppSetting)
+      : null
+    const localEditingWork = await canResumeEditingLocally(job, editingPath)
+    const isOnline = localEditingWork ||
+      (typeof options?.isOnline === 'boolean'
         ? options.isOnline
-        : await checkNetworkConnectivity({ timeoutMs: 2500 })
+        : await checkNetworkConnectivity({ timeoutMs: 2500 }))
 
     if (!isOnline) {
       // If offline, transition to interrupted and schedule network recovery without fake downloading state

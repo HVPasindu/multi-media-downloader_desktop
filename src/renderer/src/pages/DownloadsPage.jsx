@@ -22,6 +22,7 @@ import MediaThumbnail from '../components/ui/MediaThumbnail'
 import PlatformBadge from '../components/ui/PlatformBadge'
 import StatusBadge from '../components/ui/StatusBadge'
 import Pagination from '../components/common/Pagination'
+import EditingProcessingProgress from '../features/videoCompatibility/EditingProcessingProgress'
 import { useDownloadsManager } from '../hooks/useDownloadsManager'
 import { useDownloadJobActions } from '../hooks/useDownloadJobActions'
 import {
@@ -539,6 +540,7 @@ export default function DownloadsPage() {
 
                     {/* Progress Bar & Numerical Metrics */}
                     <td className="py-3.5 px-4">
+                      {item.processing ? <EditingProcessingProgress processing={item.processing} /> : (
                       <div className="flex flex-col gap-1.5">
                         <div className="flex items-center justify-between text-[11px]">
                           <span className="font-bold text-text">{item.progress}%</span>
@@ -596,13 +598,14 @@ export default function DownloadsPage() {
                           </div>
                         )}
                       </div>
+                      )}
                     </td>
 
                     {/* Status Column with animated spinner, gear, or hourglass */}
                     <td className="py-3.5 px-4">
                       <StatusBadge
                         status={item.displayStatus || item.status}
-                        subtitle={getStatusSubtitle(
+                        subtitle={item.processing ? null : getStatusSubtitle(
                           item.statusText,
                           item.displayStatus || item.status
                         )}
@@ -615,19 +618,21 @@ export default function DownloadsPage() {
                         {/* Downloading: Pause + Cancel */}
                         {isDownloading && (
                           <>
-                            <button
-                              type="button"
-                              onClick={() => handlePauseJob(item.id)}
-                              disabled={pausingJobId === item.id || cancellingJobId === item.id}
-                              className="w-8 h-8 rounded-lg bg-background/80 hover:bg-surface-elevated border border-primary/20 hover:border-primary/40 text-text-muted hover:text-text flex items-center justify-center transition-all cursor-pointer shadow-sm disabled:opacity-40 disabled:cursor-not-allowed"
-                              title="Pause download"
-                            >
-                              {pausingJobId === item.id ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin text-primary" />
-                              ) : (
-                                <Pause className="w-3.5 h-3.5" />
-                              )}
-                            </button>
+                            {!item.processing && (
+                              <button
+                                type="button"
+                                onClick={() => handlePauseJob(item.id)}
+                                disabled={pausingJobId === item.id || cancellingJobId === item.id}
+                                className="w-8 h-8 rounded-lg bg-background/80 hover:bg-surface-elevated border border-primary/20 hover:border-primary/40 text-text-muted hover:text-text flex items-center justify-center transition-all cursor-pointer shadow-sm disabled:opacity-40 disabled:cursor-not-allowed"
+                                title="Pause download"
+                              >
+                                {pausingJobId === item.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin text-primary" />
+                                ) : (
+                                  <Pause className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => handleCancelJob(item.id)}

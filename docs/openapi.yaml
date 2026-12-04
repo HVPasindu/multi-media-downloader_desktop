@@ -509,6 +509,22 @@ components:
                   type: array
                   items:
                     type: string
+                editingMp4:
+                  type: array
+                  description: Exact editing acquisition plans by resolution. Local verification is still required.
+                  items:
+                    type: object
+                    required: [quality, status, sourceBytes]
+                    properties:
+                      quality:
+                        type: string
+                        pattern: '^\d+p$'
+                      status:
+                        type: string
+                        enum: [eligible, provisional]
+                      sourceBytes:
+                        type: [integer, 'null']
+                        description: Estimated source transfer bytes when known, before local conversion.
                 mp4Formats:
                   type: array
                   items:
@@ -517,6 +533,16 @@ components:
                   type: array
                   items:
                     type: object
+            extractionStatus:
+              type: object
+              description: Present when the media engine reports partial format availability.
+              required: [partial, code]
+              properties:
+                partial:
+                  type: boolean
+                code:
+                  type: string
+                  enum: [PROVIDER_JAVASCRIPT_FAILED, PARTIAL_FORMATS]
             mediaItemId:
               type: integer
               example: 1
@@ -535,6 +561,10 @@ components:
           type: string
           pattern: '^\d+p$'
           example: 1080p
+        videoDownloadMode:
+          type: string
+          enum: [editing, original]
+          description: Optional MP4 mode. Omitting it retains original encoding where practical. The field is ignored for MP3.
         audioBitrateKbps:
           type: integer
           enum: [128, 192, 320]
@@ -569,6 +599,9 @@ components:
               enum: [mp4, mp3]
             quality:
               type: [string, 'null']
+            video_download_mode:
+              type: [string, 'null']
+              enum: [editing, original, null]
             audio_bitrate_kbps:
               type: [integer, 'null']
 
@@ -598,6 +631,9 @@ components:
           enum: [mp4, mp3]
         quality:
           type: [string, 'null']
+        video_download_mode:
+          type: [string, 'null']
+          enum: [editing, original, null]
         audio_bitrate_kbps:
           type: [integer, 'null']
         progress:

@@ -3,10 +3,10 @@ import { spawn, execFile } from 'node:child_process'
 import { getSavedDownloadPath } from './downloadSettingsService.js'
 import { getDefaultDownloadPath, resolveValidatedDownloadPath } from './downloadPathService.js'
 import { stat, lstat } from 'node:fs/promises'
-import { basename, extname } from 'node:path'
+import { basename, dirname, extname } from 'node:path'
 import { Op, Transaction } from 'sequelize'
 import { analyzeMedia } from './mediaAnalyzerService.js'
-import { validateMediaUrl } from './mediaUrlSecurityService.js'
+import { validateMediaUrl, validateMediaUrlSyntax } from './mediaUrlSecurityService.js'
 import { promisify } from 'node:util'
 import {
   DownloadError,
@@ -33,8 +33,10 @@ import {
 } from './downloadFileSafetyService.js'
 import {
   resolveYtDlpPath,
+  resolveFFmpegPath,
   resolveFFprobePath,
   resolveFFmpegLocationDirectory,
+  resolveJavaScriptRuntimePath,
   resolveJavaScriptRuntimeOption
 } from './executablePathService.js'
 import { scheduleJobRetry, clearJobRetryState } from './networkRecoveryService.js'
@@ -44,6 +46,19 @@ import {
   terminateProcessTree,
   resolveCtrlBreakHelperPath
 } from './processInterruptionService.js'
+import { isEditingJob, normalizeVideoDownloadMode } from './videoCompatibility/videoDownloadMode.js'
+import { isExactEditingSelector, selectEditingFormat } from './videoCompatibility/compatibleFormatSelector.js'
+import { inspectEngineDiagnostics } from './mediaEngineCompatibility.js'
+import {
+  convertEditingSource,
+  isVerifiedEditingPublication,
+  timeEditingStage,
+  editingProbeArgs,
+  findEditingSource,
+  getRecoverableEditingSource,
+  requireEditingExecutable,
+  verifyEditingOutput
+} from './videoCompatibility/editingMedia.js'
 
 export {
   DownloadError,
@@ -133,6 +148,7 @@ export class DownloadPausedError extends Error {
 // Step 09.F - Detect yt-dlp resume/range incompatibility (HTTP 416 / Requested Range Not Satisfiable)
 export function isResumeIncompatibilityError(error) {
   if (!error) return false
+  if (error.details?.resumeIncompatible === true) return true
   const raw = String(error?.cause?.stderr || error?.message || error?.stderr || '').toLowerCase()
 
   return (
@@ -167,7 +183,9 @@ export async function shutdownActiveDownloads({ timeoutMs = 5000 } = {}) {
   await Promise.allSettled(
     jobEntries.map(async ([jobId, processEntry]) => {
       try {
-        await gracefullyInterruptDownloadProcess(processEntry, timeoutMs)
+        if (processEntry.childProcess && !processEntry.closed) {
+          await gracefullyInterruptDownloadProcess(processEntry, timeoutMs)
+        }
       } catch (err) {
         console.error(`[download] Error interrupting job ${jobId} during shutdown:`, err)
       }
@@ -194,7 +212,8 @@ export async function createDownloadJob({
   mediaItemId,
   outputFormat,
   quality = null,
-  audioBitrateKbps = null
+  audioBitrateKbps = null,
+  videoDownloadMode
 }) {
   if (!Number.isInteger(mediaItemId) || mediaItemId <= 0) {
     throw new Error('A valid Media Item ID is required')
@@ -225,6 +244,7 @@ export async function createDownloadJob({
     source_type: 'link',
     output_format: outputFormat,
     quality: outputFormat === 'mp4' ? quality : null,
+    video_download_mode: normalizeVideoDownloadMode(outputFormat, videoDownloadMode),
     audio_bitrate_kbps: outputFormat === 'mp3' ? audioBitrateKbps : null,
     status: 'queued',
     progress: 0,
@@ -275,7 +295,8 @@ export function buildYtDlpArgs({
   jobId = null,
   tempPath = null,
   jsRuntimeOption = 'node',
-  ffmpegLocation = null
+  ffmpegLocation = null,
+  videoDownloadMode = 'original'
 }) {
   if (typeof sourceUrl !== 'string' || !sourceUrl.trim()) {
     throw new Error('A valid source URL is required')
@@ -338,6 +359,9 @@ export function buildYtDlpArgs({
     }
 
     const height = Number.parseInt(quality, 10)
+    if (videoDownloadMode === 'editing' && !isExactEditingSelector(mp4FormatSelector)) {
+      throw new DownloadError(DOWNLOAD_ERROR_CODES.EDITING_PLAN_INVALID)
+    }
 
     // Prefer the exact MP4 source formats selected
     // from the media analyzer.
@@ -347,6 +371,7 @@ export function buildYtDlpArgs({
         : `bv[height=${height}][ext=mp4]+ba[ext=m4a]/b[height=${height}][ext=mp4]`
 
     args.push('-f', formatSelector, '--merge-output-format', 'mp4')
+    if (videoDownloadMode === 'editing') args.push('--no-overwrites')
   } else if (outputFormat === 'mp3') {
     if (!SUPPORTED_MP3_BITRATES.includes(audioBitrateKbps)) {
       throw new Error('A valid audio bitrate is required')
@@ -364,6 +389,10 @@ export function buildYtDlpArgs({
 }
 
 export function runYtDlp(args, onProgress = null, onOutputLine = null, options = {}) {
+  return runManagedMediaProcess(args, onProgress, onOutputLine, options)
+}
+
+function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
   if (!Array.isArray(args) || args.length === 0 || !args.every((arg) => typeof arg === 'string')) {
     throw new Error('Valid yt-dlp arguments are required')
   }
@@ -372,6 +401,11 @@ export function runYtDlp(args, onProgress = null, onOutputLine = null, options =
     // Step 04.43 - Dynamically resolve packaged or dev yt-dlp executable path
     Promise.resolve(options?.executablePath || resolveYtDlpPath())
       .then((ytDlpExecutable) => {
+        if (options.localConversion) {
+          const entry = activeDownloadProcesses.get(options.jobId)
+          if (entry?.shutdownRequested) throw new DownloadInterruptedError('Conversion interrupted.')
+          if (entry?.cancelRequested) throw new DownloadCancelledError('Conversion cancelled.')
+        }
         const spawnOptions = {
           windowsHide: true,
           env: {
@@ -438,7 +472,7 @@ export function runYtDlp(args, onProgress = null, onOutputLine = null, options =
           shutdownRequested: false,
           // 'downloading' | 'finalizing' — set to 'finalizing' when all streams finish
           // so the Pause endpoint can return 'already_finishing' instead of interrupting
-          phase: 'downloading',
+          phase: options.localConversion ? 'finalizing' : 'downloading',
           closed: false,
           exitCode: null,
           signal: null,
@@ -465,8 +499,10 @@ export function runYtDlp(args, onProgress = null, onOutputLine = null, options =
           const existingEntry = activeDownloadProcesses.get(options.jobId)
           if (existingEntry) {
             processEntry.executionToken = existingEntry.executionToken
+            processEntry.editingProcessing = existingEntry.editingProcessing
             processEntry.cancelRequested = Boolean(existingEntry.cancelRequested)
             processEntry.pauseRequested = Boolean(existingEntry.pauseRequested)
+            processEntry.shutdownRequested = Boolean(existingEntry.shutdownRequested)
             if (existingEntry.cancelPersistedPromise) {
               processEntry.cancelPersistedPromise = existingEntry.cancelPersistedPromise
               processEntry.markCancelPersisted = existingEntry.markCancelPersisted
@@ -502,6 +538,9 @@ export function runYtDlp(args, onProgress = null, onOutputLine = null, options =
         }
 
         let errorOutput = ''
+        let solverFailed = false
+        let formatUnavailable = false
+        let resumeIncompatible = false
         let stdoutBuffer = ''
         let finalFilePath = null
 
@@ -539,6 +578,11 @@ export function runYtDlp(args, onProgress = null, onOutputLine = null, options =
             return
           }
 
+          if (options.localConversion) {
+            onOutputLine?.(cleanLine)
+            return
+          }
+
           if (
             cleanLine.includes('APPLAN2_POSTPROCESS:{"status": "started"}') ||
             cleanLine.includes('[Merger]') ||
@@ -550,12 +594,7 @@ export function runYtDlp(args, onProgress = null, onOutputLine = null, options =
 
           if (cleanLine.startsWith(fileMarker)) {
             finalFilePath = cleanLine.slice(fileMarker.length).trim()
-
-            console.log('[yt-dlp] Final file:', finalFilePath)
           } else {
-            // Print the yt-dlp output
-            console.log('[yt-dlp]', cleanLine)
-
             // Forward structured output lines to the caller
             if (typeof onOutputLine === 'function') {
               try {
@@ -597,9 +636,12 @@ export function runYtDlp(args, onProgress = null, onOutputLine = null, options =
 
         // Read errors and warnings
         child.stderr.on('data', (text) => {
+          if (options.localConversion) return
           errorOutput = (errorOutput + text).slice(-2000)
-
-          console.error('[yt-dlp]', text.trimEnd())
+          const diagnostics = inspectEngineDiagnostics(errorOutput, options.platform)
+          solverFailed ||= diagnostics.solverFailed
+          formatUnavailable ||= diagnostics.formatUnavailable
+          resumeIncompatible ||= isResumeIncompatibilityError({ stderr: errorOutput })
         })
 
         // Handle failure to start yt-dlp
@@ -624,7 +666,15 @@ export function runYtDlp(args, onProgress = null, onOutputLine = null, options =
             return
           }
 
+          if (options.localConversion) {
+            settleReject(new DownloadError(DOWNLOAD_ERROR_CODES.FFMPEG_FAILED))
+            return
+          }
           const classified = classifyDownloadError(error, { target: 'yt-dlp' })
+          if (options.editingAcquisition) {
+            settleReject(new DownloadError(classified.code))
+            return
+          }
           settleReject(new DownloadError(classified.code, classified.message, { cause: error }))
         })
 
@@ -648,7 +698,10 @@ export function runYtDlp(args, onProgress = null, onOutputLine = null, options =
           // SUCCESSFUL COMPLETION takes absolute precedence over late pause/cancel requests.
           // If yt-dlp exits 0, the download completed — a Pause or Cancel that arrived
           // milliseconds before the process closed must not convert a completed job to 'failed'.
-          if (exitCode === 0) {
+          if (exitCode === 0 && !(options.localConversion && processEntry.cancelRequested)) {
+            if (solverFailed) {
+              console.warn('[download] Acquisition continued after provider JavaScript warning', { jobId: options.jobId })
+            }
             settleResolve({
               success: true,
               exitCode,
@@ -668,6 +721,13 @@ export function runYtDlp(args, onProgress = null, onOutputLine = null, options =
             return
           }
 
+          if (options.localConversion) {
+            settleReject(new DownloadError(
+              DOWNLOAD_ERROR_CODES.FFMPEG_FAILED,
+              'Editing & Playback conversion failed. Try Original Quality or retry this job.'
+            ))
+            return
+          }
           const reason = signal ? `signal ${signal}` : `exit code ${exitCode}`
 
           const classified = classifyDownloadError(new Error(`yt-dlp failed (${reason})`), {
@@ -675,15 +735,15 @@ export function runYtDlp(args, onProgress = null, onOutputLine = null, options =
             stderr: errorOutput
           })
 
-          settleReject(
-            new DownloadError(classified.code, classified.message, {
-              cause: {
-                exitCode,
-                signal,
-                stderr: errorOutput.trim()
-              }
-            })
-          )
+          let code = classified.code
+          if (solverFailed && formatUnavailable &&
+              ['FORMAT_UNAVAILABLE', 'MEDIA_UNAVAILABLE', 'YT_DLP_FAILED', 'UNKNOWN_ERROR'].includes(code)) {
+            code = DOWNLOAD_ERROR_CODES.MEDIA_ENGINE_PARTIAL_FORMATS
+          } else if (options.editingAcquisition && code === DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE) {
+            code = DOWNLOAD_ERROR_CODES.EDITING_SOURCE_UNAVAILABLE
+          }
+          console.warn('[download] Acquisition exited', { jobId: options.jobId, code, exitCode })
+          settleReject(new DownloadError(code, null, { details: { resumeIncompatible } }))
         })
       })
       .catch((pathError) => {
@@ -712,7 +772,7 @@ export async function claimQueuedDownloadJob(jobId) {
   // Step 09.I - Preserve existing progress & downloaded bytes if job has existing progress (resuming job)
   if (job.progress == null || job.progress <= 0) {
     updatePayload.progress = 0
-    updatePayload.downloaded_bytes = 0
+    if (!isEditingJob(job)) updatePayload.downloaded_bytes = 0
   }
 
   const [updatedCount] = await DownloadJob.update(updatePayload, {
@@ -877,7 +937,10 @@ export async function cancelRunningDownload(jobId, timeoutMs = 4000) {
   processEntry.cancelRequested = true
 
   // If in starting phase (process not spawned yet), await cancelPersistedPromise from executeDownloadJob
-  if (processEntry.phase === 'starting') {
+  if (
+    processEntry.phase === 'starting' ||
+    (!processEntry.childProcess && processEntry.phase === 'finalizing')
+  ) {
     if (processEntry.managedByJobExecutor && processEntry.cancelPersistedPromise) {
       const persistResult = await Promise.race([
         processEntry.cancelPersistedPromise,
@@ -999,13 +1062,6 @@ export async function pauseRunningDownload(jobId, timeoutMs = 4000) {
     }
   }
 
-  if (!processEntry.childProcess) {
-    return {
-      success: false,
-      reason: 'not_running'
-    }
-  }
-
   // If the download has already entered the finalization phase (FFmpeg merge / post-processing),
   // it cannot be safely paused. Return a specific outcome so callers can inform the user.
   if (processEntry.phase === 'finalizing') {
@@ -1013,6 +1069,10 @@ export async function pauseRunningDownload(jobId, timeoutMs = 4000) {
       success: false,
       reason: 'already_finishing'
     }
+  }
+
+  if (!processEntry.childProcess) {
+    return { success: false, reason: 'not_running' }
   }
 
   // Prevent duplicate pause requests / deduplicate in-flight operations
@@ -1234,8 +1294,9 @@ export async function prepareDownloadJobExecution(jobId) {
     throw new Error('Media Item or source URL not found')
   }
 
-  // Step 04.40 - Preflight URL security validation before network execution
-  await validateMediaUrl(media.source_url)
+  const mode = normalizeVideoDownloadMode(job.output_format, job.video_download_mode ?? undefined)
+  let admission
+  if (mode !== 'editing') admission = await validateMediaUrl(media.source_url)
 
   // Get the selected or default download folder
   const savedPath = await getSavedDownloadPath(AppSetting)
@@ -1249,18 +1310,43 @@ export async function prepareDownloadJobExecution(jobId) {
   // Check for existing valid job output for adoption or conflict
   const existingValidFile = await assertNoJobOutputFileConflict(downloadPath, job.id, {
     allowAdoption: true,
-    expectedFormat: job.output_format
+    expectedFormat: job.output_format,
+    preserveConflicts: mode === 'editing'
   })
+
+  const editingSource = existingValidFile ? null : await getRecoverableEditingSource(job, downloadPath)
+  let editingTools
+  if (mode === 'editing') {
+    if (editingSource || existingValidFile) validateMediaUrlSyntax(media.source_url)
+    else {
+      admission = await validateMediaUrl(media.source_url)
+      editingTools = await resolveEditingAcquisitionTools()
+    }
+  }
+
+  let toolchain
+  if (editingTools) {
+    toolchain = { executablePath: editingTools.ytDlp, jsRuntimeOption: 'node:' + editingTools.runtime }
+  } else if (mode !== 'editing') {
+    toolchain = {
+      executablePath: await resolveYtDlpPath(),
+      jsRuntimeOption: await resolveJavaScriptRuntimeOption()
+    }
+  }
 
   // Select exact MP4 video and audio source formats
   let mp4FormatSelector = null
   let estimatedRequiredBytes = null
+  let editingPlan = null
 
-  if (job.output_format === 'mp4') {
-    const analysis = await analyzeMedia(media.source_url)
+  if (job.output_format === 'mp4' && !editingSource && !(mode === 'editing' && existingValidFile)) {
+    const analysis = await analyzeMedia(media.source_url, { toolchain, refreshPartial: mode === 'editing' })
     const availableFormats = analysis.availableFormats ?? {}
 
-    const resolved = resolveMp4FormatSelector(availableFormats, job.quality)
+    const resolved = mode === 'editing'
+      ? selectEditingFormat(availableFormats, job.quality, { partialExtraction: analysis.extractionStatus?.partial })
+      : resolveMp4FormatSelector(availableFormats, job.quality)
+    if (mode === 'editing') editingPlan = resolved
     mp4FormatSelector = resolved.selector
     estimatedRequiredBytes = resolved.estimatedRequiredBytes
   } else if (job.output_format === 'mp3') {
@@ -1290,9 +1376,12 @@ export async function prepareDownloadJobExecution(jobId) {
   // Create a dedicated temporary workspace for this download job
   const tempPath = await prepareJobTemporaryWorkspace(job.id, downloadPath)
 
+  if (editingSource || (mode === 'editing' && existingValidFile)) {
+    return { jobId, downloadPath, tempPath, existingValidFile, editingSource, editingPlan }
+  }
+
   // Step 04.43 - Resolve packaged/dev FFmpeg location and JS runtime options
-  const jsRuntimeOption = await resolveJavaScriptRuntimeOption()
-  const ffmpegLocation = await resolveFFmpegLocationDirectory()
+  const ffmpegLocation = editingTools ? dirname(editingTools.ffmpeg) : await resolveFFmpegLocationDirectory()
 
   // Prepare yt-dlp arguments
   const args = buildYtDlpArgs({
@@ -1300,12 +1389,13 @@ export async function prepareDownloadJobExecution(jobId) {
     outputFormat: job.output_format,
     quality: job.quality,
     audioBitrateKbps: job.audio_bitrate_kbps,
-    downloadPath,
+    downloadPath: mode === 'editing' ? tempPath : downloadPath,
     mp4FormatSelector,
     jobId: job.id,
     tempPath,
-    jsRuntimeOption,
-    ffmpegLocation
+    jsRuntimeOption: toolchain.jsRuntimeOption,
+    ffmpegLocation,
+    videoDownloadMode: mode
   })
 
   return {
@@ -1313,8 +1403,30 @@ export async function prepareDownloadJobExecution(jobId) {
     downloadPath,
     tempPath,
     args,
-    existingValidFile
+    downloadExecutable: toolchain.executablePath,
+    platform: admission?.platform,
+    existingValidFile,
+    editingPlan
   }
+}
+
+async function resolveEditingAcquisitionTools() {
+  const runtime = await requireEditingExecutable(
+    await resolveJavaScriptRuntimePath(), DOWNLOAD_ERROR_CODES.JAVASCRIPT_RUNTIME_NOT_FOUND
+  )
+  const ytDlp = await requireEditingExecutable(
+    await resolveYtDlpPath(), DOWNLOAD_ERROR_CODES.YT_DLP_NOT_FOUND,
+    'The bundled yt-dlp executable is missing or invalid. Verify the application binaries.'
+  )
+  const ffmpeg = await requireEditingExecutable(
+    await resolveFFmpegPath(), DOWNLOAD_ERROR_CODES.FFMPEG_NOT_FOUND,
+    'The bundled FFmpeg executable is missing or invalid. Verify the application binaries.'
+  )
+  await requireEditingExecutable(
+    await resolveFFprobePath(), DOWNLOAD_ERROR_CODES.FFPROBE_NOT_FOUND,
+    'The bundled FFprobe executable is missing or invalid. Verify the application binaries.'
+  )
+  return { runtime, ytDlp, ffmpeg }
 }
 
 export async function verifyDownloadedFile(finalFilePath, options = {}) {
@@ -1423,11 +1535,14 @@ export async function verifyDownloadedFile(finalFilePath, options = {}) {
   }
 }
 
-export async function verifyFinalMediaContent(filePath, expectedFormat) {
+async function probeFinalMedia(filePath, editing = false) {
   // Step 04.43 - Dynamically resolve packaged or dev ffprobe executable path inside protected error handling
   let ffprobeExecutable
   try {
     ffprobeExecutable = await resolveFFprobePath()
+    if (editing) {
+      await requireEditingExecutable(ffprobeExecutable, DOWNLOAD_ERROR_CODES.FFPROBE_NOT_FOUND)
+    }
   } catch (resolveErr) {
     if (
       resolveErr?.code === 'ENOENT' ||
@@ -1435,7 +1550,8 @@ export async function verifyFinalMediaContent(filePath, expectedFormat) {
     ) {
       throw new DownloadError(
         DOWNLOAD_ERROR_CODES.FFPROBE_NOT_FOUND,
-        'FFprobe executable was not found. FFmpeg tools must be available in PATH',
+        editing ? 'The bundled FFprobe executable is required for Editing & Playback.'
+          : 'FFprobe executable was not found. FFmpeg tools must be available in PATH',
         { cause: resolveErr }
       )
     }
@@ -1450,7 +1566,7 @@ export async function verifyFinalMediaContent(filePath, expectedFormat) {
   try {
     const res = await execFileAsync(
       ffprobeExecutable,
-      [
+      editing ? editingProbeArgs(filePath) : [
         '-v',
         'error',
         '-show_entries',
@@ -1489,7 +1605,8 @@ export async function verifyFinalMediaContent(filePath, expectedFormat) {
       ) {
         throw new DownloadError(
           DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED,
-          `Media file is corrupted or invalid: ${stderr.trim().split('\n')[0]}`,
+          editing ? 'Editing media file is corrupted or incomplete.'
+            : `Media file is corrupted or invalid: ${stderr.trim().split('\n')[0]}`,
           { cause: error }
         )
       }
@@ -1497,20 +1614,28 @@ export async function verifyFinalMediaContent(filePath, expectedFormat) {
 
     throw new DownloadError(
       DOWNLOAD_ERROR_CODES.FFPROBE_FAILED,
-      `FFprobe inspection failed: ${error.message}`,
+      editing ? 'FFprobe could not inspect the editing media file.'
+        : `FFprobe inspection failed: ${error.message}`,
       { cause: error }
     )
   }
 
-  let probeData
   try {
-    probeData = JSON.parse(stdout)
+    return JSON.parse(stdout)
   } catch (parseError) {
     throw new DownloadError(
       DOWNLOAD_ERROR_CODES.FFPROBE_FAILED,
       `FFprobe returned malformed JSON output: ${parseError.message}`,
       { cause: parseError }
     )
+  }
+}
+
+export async function verifyFinalMediaContent(filePath, expectedFormat, options = {}) {
+  const editing = expectedFormat === 'mp4' && options.videoDownloadMode === 'editing'
+  const probeData = await probeFinalMedia(filePath, editing)
+  if (editing) {
+    return verifyEditingOutput(probeData, Number.parseInt(options.quality, 10), options.width)
   }
 
   const containerNames = String(probeData?.format?.format_name ?? '').split(',')
@@ -1561,6 +1686,11 @@ export async function verifyFinalMediaContent(filePath, expectedFormat) {
   return true
 }
 
+export function getEditingProcessing(job) {
+  if (job.status !== 'downloading' || !isEditingJob(job)) return null
+  return activeDownloadProcesses.get(job.id)?.editingProcessing?.current ?? null
+}
+
 //save download file in downloadfile table
 export async function saveDownloadedFile(
   jobId,
@@ -1605,7 +1735,10 @@ export async function saveDownloadedFile(
 
   // Verify actual media container and streams before saving if not already pre-verified
   if (!preVerifiedFile) {
-    await verifyFinalMediaContent(verifiedFile.filePath, job.output_format)
+    await verifyFinalMediaContent(verifiedFile.filePath, job.output_format, {
+      videoDownloadMode: job.video_download_mode,
+      quality: job.quality
+    })
   }
 
   // 7. Prevent multiple file records for the same job
@@ -1750,7 +1883,27 @@ export async function executeDownloadJob(jobId, options = {}) {
   }
 
   // Main download lifecycle variables
+  const editing = isEditingJob(claimedJob)
+  const timingObserver = editing && executionHooksForTesting?.onEditingTiming
+  const timeStage = (stage, action) => timeEditingStage(timingObserver, stage, action)
+  if (editing) startupEntry.editingProcessing = { current: null }
+  const reportEditingStage = (stage, percent = null) => {
+    if (activeDownloadProcesses.get(jobId)?.executionToken === startupEntry.executionToken) {
+      startupEntry.editingProcessing.current = { stage, percent }
+    }
+  }
+  const outputProfile = { videoDownloadMode: claimedJob.video_download_mode, quality: claimedJob.quality }
+  const checkEditingInterruption = () => {
+    const entry = activeDownloadProcesses.get(jobId)
+    if (entry?.shutdownRequested) throw new DownloadInterruptedError('Editing preparation was interrupted.')
+    if (entry?.cancelRequested) throw new DownloadCancelledError('Editing preparation was cancelled.')
+  }
+  const reserveEditingFinalization = () => {
+    checkEditingInterruption()
+    activeDownloadProcesses.set(jobId, { ...startupEntry, phase: 'finalizing' })
+  }
   let execution = null
+  let editingSourceRetained = false
   let finalFilePath = null
   let verificationFailed = false
   let progressWriteChain = Promise.resolve()
@@ -2059,6 +2212,10 @@ export async function executeDownloadJob(jobId, options = {}) {
 
     // Step 04.38 - Adopt pre-existing valid output file if application previously stopped after yt-dlp moved file
     if (execution.existingValidFile) {
+      if (editing) {
+        reserveEditingFinalization()
+        reportEditingStage('verifying')
+      }
       let candidateVerified = null
       try {
         candidateVerified = await verifyDownloadedFile(execution.existingValidFile, {
@@ -2066,9 +2223,13 @@ export async function executeDownloadJob(jobId, options = {}) {
           jobId,
           expectedFormat: claimedJob.output_format
         })
-        await verifyFinalMediaContent(candidateVerified.filePath, claimedJob.output_format)
+        await verifyFinalMediaContent(candidateVerified.filePath, claimedJob.output_format, outputProfile)
+        if (editing) checkEditingInterruption()
       } catch (adoptionErr) {
-        if (adoptionErr?.code === DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED) {
+        if (adoptionErr instanceof DownloadCancelledError || adoptionErr instanceof DownloadInterruptedError) {
+          throw adoptionErr
+        }
+        if (!editing && adoptionErr?.code === DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED) {
           console.warn(
             `[download] Job ${jobId} candidate output file confirmed invalid: ${adoptionErr.message}. Removing invalid orphan.`
           )
@@ -2080,7 +2241,7 @@ export async function executeDownloadJob(jobId, options = {}) {
             `[download] Job ${jobId} candidate output file inspection error: ${adoptionErr.message}. Output preserved.`
           )
           try {
-            await markDownloadJobFailed(jobId, adoptionErr)
+            executionErrorPersisted = Boolean(await markDownloadJobFailed(jobId, adoptionErr))
           } catch (statusErr) {
             console.error(
               `[download] Failed to persist failed state for job ${jobId} during adoption error:`,
@@ -2097,6 +2258,7 @@ export async function executeDownloadJob(jobId, options = {}) {
         )
         let completionResult
         try {
+          if (editing) reportEditingStage('saving')
           completionResult = await withCompletionWriteLock(async () => {
             return await getDatabase().transaction(
               { type: Transaction.TYPES.IMMEDIATE },
@@ -2150,7 +2312,9 @@ export async function executeDownloadJob(jobId, options = {}) {
     const streamTracker = createMultiStreamProgressTracker()
 
     // 6. Execute yt-dlp with MP3 and MP4 callbacks
-    const result = await runYtDlp(
+    const acquisitionStarted = timingObserver ? performance.now() : null
+    let mergeStarted = null
+    const result = execution.editingSource ? { finalFilePath: execution.editingSource.path } : await runYtDlp(
       execution.args,
 
       // Existing MP3 percentage callback
@@ -2169,6 +2333,13 @@ export async function executeDownloadJob(jobId, options = {}) {
       // Structured output callback for both MP3 and MP4
       (line) => {
         const snapshot = streamTracker.consumeLine(line)
+
+        if (editing && startupEntry.editingProcessing.current?.stage !== 'merging' &&
+            ((snapshot?.postprocess?.status === 'started' && /^(?:FFmpeg)?Merger$/i.test(snapshot.postprocess.postprocessor)) ||
+             line.startsWith('[Merger]'))) {
+          reportEditingStage('merging')
+          if (timingObserver) mergeStarted = performance.now()
+        }
 
         if (!snapshot) {
           return
@@ -2212,8 +2383,25 @@ export async function executeDownloadJob(jobId, options = {}) {
       },
 
       // Options for process tracking & safe cancellation
-      { jobId, managedByJobExecutor: true }
+      {
+        jobId,
+        managedByJobExecutor: true,
+        editingAcquisition: editing,
+        platform: execution.platform,
+        ...(execution.downloadExecutable ? { executablePath: execution.downloadExecutable } : {})
+      }
     )
+
+    if (editing) {
+      reserveEditingFinalization()
+      if (timingObserver && !execution.editingSource) {
+        const finished = performance.now()
+        timingObserver('acquisition', (mergeStarted ?? finished) - acquisitionStarted)
+        if (mergeStarted !== null) timingObserver('merge', finished - mergeStarted)
+      }
+      reportEditingStage('preparing')
+      scheduleOverallProgress(99)
+    }
 
     // Flush any remaining downloaded bytes and total bytes
     scheduleDownloadedBytes(
@@ -2224,7 +2412,7 @@ export async function executeDownloadJob(jobId, options = {}) {
     )
 
     // Wait until all progress and byte writes finish
-    await progressWriteChain
+    await timeStage('progress_flush', () => progressWriteChain)
 
     if (progressWriteError) {
       throw progressWriteError
@@ -2232,6 +2420,7 @@ export async function executeDownloadJob(jobId, options = {}) {
 
     // 8. Verify final path
     if (!result.finalFilePath) {
+      if (editing) throw new DownloadError(DOWNLOAD_ERROR_CODES.EDITING_SOURCE_UNAVAILABLE)
       throw new DownloadError(
         DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED,
         'yt-dlp did not return a final file path'
@@ -2240,14 +2429,64 @@ export async function executeDownloadJob(jobId, options = {}) {
 
     finalFilePath = result.finalFilePath
 
+    let editingVerification = null
+    if (editing) {
+      const source = await timeStage('discovery', () => findEditingSource(execution.tempPath, jobId))
+      if (!source || source.path.toLowerCase() !== finalFilePath.toLowerCase()) {
+        throw new DownloadError(DOWNLOAD_ERROR_CODES.EDITING_PROFILE_UNAVAILABLE)
+      }
+      const converted = await convertEditingSource(
+        {
+          source,
+          workspace: execution.tempPath,
+          downloadPath: execution.downloadPath,
+          height: Number.parseInt(claimedJob.quality, 10),
+          width: execution.editingPlan?.width
+        },
+        {
+          probe: (file) => probeFinalMedia(file, true),
+          preflight: async (sourceBytes) => {
+            editingSourceRetained = true
+            const disk = await checkDownloadDiskSpace({
+              downloadPath: execution.downloadPath,
+              estimatedRequiredBytes: sourceBytes * 2
+            })
+            if (!disk.sufficient) throw new DownloadError(DOWNLOAD_ERROR_CODES.DISK_FULL)
+          },
+          assertActive: checkEditingInterruption,
+          onStage: reportEditingStage,
+          onTiming: timingObserver,
+          run: async (args, onProgress) => {
+            const executablePath = await requireEditingExecutable(
+              await resolveFFmpegPath(), DOWNLOAD_ERROR_CODES.FFMPEG_NOT_FOUND
+            )
+            await runManagedMediaProcess(args, null, onProgress, {
+              jobId, managedByJobExecutor: true, localConversion: true, executablePath
+            })
+            reserveEditingFinalization()
+          }
+        }
+      ).catch((error) => {
+        if (error.code === 'EEXIST') {
+          throw new DownloadError(DOWNLOAD_ERROR_CODES.EDITING_PUBLICATION_FAILED,
+            'An existing file occupies the output path. It was preserved.')
+        }
+        throw error
+      })
+      outputProfile.width = converted.width
+      editingVerification = converted.verification
+      finalFilePath = converted.filePath
+      result.finalFilePath = converted.filePath
+    }
+
     // Verify final media file outside any transaction to avoid holding database locks during ffprobe
     let verifiedFile
     try {
-      verifiedFile = await verifyDownloadedFile(finalFilePath, {
+      verifiedFile = await timeStage('output_file_safety', () => verifyDownloadedFile(finalFilePath, {
         downloadPath: execution.downloadPath,
         jobId,
         expectedFormat: claimedJob.output_format
-      })
+      }))
       const fileFormat = extname(verifiedFile.filePath).slice(1).toLowerCase()
 
       if (fileFormat !== claimedJob.output_format) {
@@ -2257,9 +2496,17 @@ export async function executeDownloadJob(jobId, options = {}) {
         )
       }
 
-      await verifyFinalMediaContent(verifiedFile.filePath, claimedJob.output_format)
+      await timeStage('final_verification', async () => {
+        if (!editingVerification) {
+          await verifyFinalMediaContent(verifiedFile.filePath, claimedJob.output_format, outputProfile)
+        } else if (!await isVerifiedEditingPublication(editingVerification, verifiedFile.filePath,
+          Number.parseInt(claimedJob.quality, 10), outputProfile.width)) {
+          throw new DownloadError(DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED)
+        }
+      })
+      if (editing) checkEditingInterruption()
     } catch (verifyErr) {
-      verificationFailed = verifyErr?.code === DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED
+      verificationFailed = !editing && verifyErr?.code === DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED
       throw verifyErr
     }
 
@@ -2269,14 +2516,25 @@ export async function executeDownloadJob(jobId, options = {}) {
     let savedFile = null
     let completedJob = null
 
+    if (editing) reportEditingStage('saving')
+
     while (completionAttempt < MAX_COMPLETION_RETRIES) {
       completionAttempt += 1
 
       try {
+        const lockStarted = timingObserver ? performance.now() : null
         const completionResult = await withCompletionWriteLock(async () => {
-          return await getDatabase().transaction(
+          if (timingObserver) timingObserver('completion_lock_wait', performance.now() - lockStarted)
+          return await timeStage('completion_transaction', () => getDatabase().transaction(
             { type: Transaction.TYPES.IMMEDIATE },
             async (transaction) => {
+              if (editingVerification) {
+                if (!await isVerifiedEditingPublication(editingVerification, verifiedFile.filePath,
+                  Number.parseInt(claimedJob.quality, 10), outputProfile.width)) {
+                  throw new DownloadError(DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED)
+                }
+                checkEditingInterruption()
+              }
               // Save the downloaded file record (using preVerifiedFile to avoid re-running ffprobe)
               const saved = await saveDownloadedFile(
                 jobId,
@@ -2297,7 +2555,7 @@ export async function executeDownloadJob(jobId, options = {}) {
                 completedJob: completed
               }
             }
-          )
+          ))
         })
 
         savedFile = completionResult.savedFile
@@ -2335,7 +2593,7 @@ export async function executeDownloadJob(jobId, options = {}) {
 
     // Safely clean up job-owned temporary workspace after successful completion
     try {
-      await cleanupJobTemporaryFiles(jobId, execution.downloadPath)
+      await timeStage('cleanup', () => cleanupJobTemporaryFiles(jobId, execution.downloadPath))
     } catch (cleanupError) {
       console.warn(
         `[download] Failed to clean temporary workspace for completed job ${jobId}:`,
@@ -2821,6 +3079,9 @@ export async function executeDownloadJob(jobId, options = {}) {
       } catch (statusError) {
         console.error('Could not save failed job status:', statusError)
       }
+
+      // Keep the inspected source available for a same-mode retry of local processing.
+      if (editingSourceRetained) throw activeError
 
       // Safely clean up job-owned temporary workspace after failure
       try {

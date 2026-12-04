@@ -28,6 +28,13 @@ export default function defineDownloadJob(sequelize) {
       quality: {
         type: DataTypes.STRING(30)
       },
+      video_download_mode: {
+        type: DataTypes.STRING(10),
+        allowNull: true,
+        validate: {
+          isIn: [['editing', 'original']]
+        }
+      },
       audio_bitrate_kbps: {
         type: DataTypes.INTEGER
       },
