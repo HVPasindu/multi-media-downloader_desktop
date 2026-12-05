@@ -555,21 +555,7 @@ export default function DownloadsPage() {
                           </span>
                         </div>
 
-                        {/* Progress Bar Track */}
-                        <div className="w-full h-2 rounded-full bg-background overflow-hidden border border-primary/10">
-                          <div
-                            className={`h-full rounded-full transition-all duration-300 ${
-                              isPaused
-                                ? 'bg-purple-500/80'
-                                : isInterrupted
-                                  ? 'bg-amber-400/80'
-                                  : isDownloading || isResuming
-                                    ? 'theme-accent-gradient-2'
-                                    : 'bg-primary/20'
-                            }`}
-                            style={{ width: `${item.progress}%` }}
-                          />
-                        </div>
+                        <progress aria-label="Download progress" max={100} value={item.progress} className="download-progress-bar h-2 w-full" />
 
                         {/* Live Speed & ETA when downloading, paused, interrupted, or resuming */}
                         {showRecoveryInfo && (

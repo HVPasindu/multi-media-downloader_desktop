@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import {
   setupRendererTestEnvironment,
@@ -192,4 +193,91 @@ test('C-UI active pages use authoritative bytes, speed, ETA and stage instead of
     }
   }
   console.log(JSON.stringify({ stage: 'mock_snapshot_to_render', delays }))
+})
+
+test('C1-THEME both actual pages use the active appearance variables for all meter states', async (t) => {
+  t.mock.method(globalThis, 'fetch', () => { throw Error('Unexpected network request') })
+  const env = rendererEnv = await setupRendererTestEnvironment()
+  const { default: DownloaderPage } = await import('../src/renderer/src/pages/DownloaderPage.jsx')
+  const { default: DownloadsPage } = await import('../src/renderer/src/pages/DownloadsPage.jsx')
+  const { MemoryRouter } = await import('react-router-dom')
+  const {
+    THEME_PRESETS, BACKGROUND_PRESETS, setPresetTheme, setCustomTheme,
+    setBackgroundPreset, setCustomBackgroundHex, deriveBackgroundPalette
+  } = await import('../src/renderer/src/utils/appearanceTheme.js')
+  const css = await readFile(new URL('../src/renderer/src/styles/theme.css', import.meta.url), 'utf8')
+  assert.match(css, /\.download-progress-bar::-webkit-progress-bar\s*\{\s*background: var\(--app-surface-deep\)/)
+  assert.match(css, /\.download-progress-bar::-webkit-progress-value[^}]*linear-gradient\(90deg, var\(--theme-primary\), var\(--theme-secondary-accent\)\)/)
+  const unknownStyle = css.match(/\.download-progress-bar:indeterminate::-webkit-progress-bar\s*\{([^}]+)\}/)?.[1]
+  assert.match(unknownStyle, /repeating-linear-gradient[^;]*--theme-secondary-accent/)
+  assert.doesNotMatch(unknownStyle, /animation|transition/)
+  assert.match(css, /@media \(forced-colors: active\)\s*\{\s*\.download-progress-bar\s*\{\s*appearance: auto/)
+
+  const active = { id: 88, status: 'downloading', output_format: 'mp4', video_download_mode: 'editing',
+    quality: '360p', progress: 45, downloaded_bytes: 183100000, total_bytes: 277900000,
+    media: { id: 1, title: 'Theme fixture', platform: 'youtube' } }
+  const processingJob = { ...active, id: 89, status: 'downloading', progress: 99 }
+  const paused = { ...active, id: 90, status: 'paused' }
+  const transfer = { id: 88, attempt: 10, sequence: 1, stage: 'downloading', bytes: active.downloaded_bytes,
+    total: active.total_bytes, confidence: 'exact', percent: 65.9, finished: false, speed: 3000000, eta: 32 }
+  const bridge = createMockWindowApi({ jobs: [active, processingJob, paused] })
+  let processingStage = 'converting_video'
+  let sequence = 1
+  env.window.api = { ...bridge.api, request: (args) => args.path === '/api/downloads/progress'
+    ? Promise.resolve({ ok: true, data: { success: true, data: [
+      transfer,
+      { ...transfer, id: 89, sequence, finished: true, stage: processingStage, percent: 100, speed: null, eta: null,
+        processing: { stage: processingStage, percent: processingStage === 'converting_video' ? 50 : null } }
+    ] } })
+    : bridge.api.request(args) }
+
+  for (const Page of [DownloaderPage, DownloadsPage]) {
+    processingStage = 'converting_video'
+    processingJob.output_format = 'mp4'
+    processingJob.video_download_mode = 'editing'
+    sequence++
+    const { root, container } = await renderStrict(env,
+      env.React.createElement(MemoryRouter, null, env.React.createElement(Page)))
+    try {
+      const meter = (name) => container.querySelector(`progress.download-progress-bar[aria-label="${name}"]`)
+      const live = await waitForDom(env, () => meter('Network transfer')?.value === 65.9 && meter('Network transfer'))
+      const editing = await waitForDom(env, () => meter('Converting video'))
+      assert.equal(editing.value, 50)
+      const fallback = meter('Download progress')
+      assert.equal(fallback.value, 45)
+      assert.match(fallback.parentElement.textContent, /Paused/)
+      assert.equal(live.max, 100)
+      const style = env.window.document.documentElement.style
+      for (const preset of THEME_PRESETS) {
+        setPresetTheme(preset.id)
+        assert.equal(style.getPropertyValue('--theme-primary'), preset.primary)
+        assert.equal(style.getPropertyValue('--theme-secondary-accent'), preset.secondary)
+        assert.equal(meter('Network transfer'), live)
+        assert.equal(meter('Converting video'), editing)
+      }
+      for (const bg of BACKGROUND_PRESETS) {
+        setBackgroundPreset(bg.id)
+        assert.equal(style.getPropertyValue('--app-surface-deep'),
+          deriveBackgroundPalette(bg.isDark ? 'dark' : 'light', bg.id).surfaceDeep)
+      }
+      setCustomBackgroundHex('#F3E8D5')
+      setCustomTheme('#3675A8')
+      assert.equal(style.getPropertyValue('--theme-primary'), '#3675A8')
+      assert.equal(style.getPropertyValue('--app-surface-deep'), deriveBackgroundPalette('custom', null, '#F3E8D5').surfaceDeep)
+      assert.equal(meter('Network transfer'), live)
+      assert.equal(meter('Converting video'), editing)
+      processingJob.video_download_mode = 'original'
+      processingStage = 'merging'
+      sequence++
+      assert.equal((await waitForDom(env, () => meter('Merging streams'))).position, -1)
+      processingJob.output_format = 'mp3'
+      processingStage = 'converting_audio'
+      sequence++
+      assert.equal((await waitForDom(env, () => meter('Converting audio'))).position, -1)
+      assert.equal(meter('Network transfer').value, 65.9)
+    } finally {
+      await unmountStrict(env, root)
+      env.clearTrackedTimers()
+    }
+  }
 })

@@ -76,6 +76,8 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
       const validId = typeof id === 'string' && SAFE_ID.test(id)
       const record = records.length === 1 && (!validId || !records[0].id)
         ? records[0] : validId ? records.find((r) => r.id === id) : null
+      // The first count of another resumed stream can include retained bytes.
+      const resumedStreamBaseline = offset > 0 && record && !record.seen && event.downloaded_bytes > 0
       if (!record) {
         ambiguous = true
         unattributed = Math.max(unattributed, event.downloaded_bytes)
@@ -101,12 +103,12 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
       const bytes = Math.max(offset, unattributed, records.reduce((sum, r) => sum + r.bytes, 0))
       if (event.downloaded_bytes > 0 && firstBytesAt === null) firstBytesAt = time
       const advanced = bytes > highWater
-      if (!ambiguous && (!sample || (advanced && time - lastBytesAt >= STALE_MS))) {
+      if (!ambiguous && (!sample || resumedStreamBaseline || (advanced && time - lastBytesAt >= STALE_MS))) {
         sample = { bytes, time }
         speed = null
       } else if (!ambiguous && bytes > sample.bytes && time - sample.time >= SAMPLE_MS) {
         const measured = (bytes - sample.bytes) * 1000 / (time - sample.time)
-        speed = Math.min(Number.MAX_SAFE_INTEGER, Math.round(speed === null ? measured : speed * 0.35 + measured * 0.65))
+        speed = Math.min(Number.MAX_SAFE_INTEGER, speed === null ? measured : speed * 0.35 + measured * 0.65)
         sample = { bytes, time }
       }
       if (lastBytesAt === null || advanced) lastBytesAt = time

@@ -9,7 +9,7 @@ export default function EditingProcessingProgress({ processing }) {
         aria-label={processing.label}
         max={100}
         value={processing.percent ?? undefined}
-        className="h-1.5 w-full accent-primary"
+        className="download-progress-bar h-1.5 w-full"
       />
     </div>
   )

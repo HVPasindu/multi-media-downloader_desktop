@@ -2047,6 +2047,9 @@ async function executeDownloadJobAttempt(jobId, options) {
   }
 
   let executionErrorPersisted = false
+  let acceptingNativeProgress = false
+  const ownsNativeProgress = () => acceptingNativeProgress &&
+    activeDownloadProcesses.get(jobId)?.executionToken === executionToken
 
   try {
     if (typeof executionHooksForTesting?.beforePrepareWorkspace === 'function') {
@@ -2342,12 +2345,13 @@ async function executeDownloadJobAttempt(jobId, options) {
     // 6. Execute yt-dlp with MP3 and MP4 callbacks
     const acquisitionStarted = timingObserver ? performance.now() : null
     let mergeStarted = null
+    acceptingNativeProgress = !execution.editingSource
     const result = execution.editingSource ? { finalFilePath: execution.editingSource.path } : await runYtDlp(
       execution.args,
 
       // Existing MP3 percentage callback
       (streamPercent) => {
-        if (claimedJob.output_format !== 'mp3') {
+        if (!ownsNativeProgress() || claimedJob.output_format !== 'mp3') {
           return
         }
 
@@ -2360,7 +2364,7 @@ async function executeDownloadJobAttempt(jobId, options) {
 
       // Structured output callback for both MP3 and MP4
       (line) => {
-        if (activeDownloadProcesses.get(jobId)?.executionToken !== executionToken) return
+        if (!ownsNativeProgress()) return
         const snapshot = streamTracker.consumeLine(line)
         const started = snapshot?.postprocess?.status === 'started' && snapshot.postprocess.postprocessor
         if (/^(?:FFmpeg)?Merger$/i.test(started || '') || line.startsWith('[Merger]')) {
@@ -2428,6 +2432,7 @@ async function executeDownloadJobAttempt(jobId, options) {
         ...(execution.downloadExecutable ? { executablePath: execution.downloadExecutable } : {})
       }
     )
+    acceptingNativeProgress = false
 
     if (result.finalFilePath) live.finish(editing ? 'preparing' : 'verifying')
     if (timingObserver && !execution.editingSource) {
@@ -2653,6 +2658,7 @@ async function executeDownloadJobAttempt(jobId, options) {
       file: savedFile
     }
   } catch (error) {
+    acceptingNativeProgress = false
     // Complete any pending progress database writes
     await flushProgress()
 

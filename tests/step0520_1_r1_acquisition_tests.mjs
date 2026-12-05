@@ -50,6 +50,12 @@ const runtime = {
           }
           if (runtime.rangeFailures > 0) {
             runtime.rangeFailures--
+            if (runtime.captureRangeChild) {
+              runtime.rangeChild = child
+              const row = (await invoke(controller.getActiveDownloadProgressController)).data.data
+                .find((entry) => entry.id === runtime.rangeJobId)
+              runtime.rangeAttempt = row.attempt
+            }
             child.stderr.write('ERROR: HTTP Error 416: Requested Range Not Satisfiable\n')
             child.emit('close', 1, null)
             return
@@ -66,11 +72,25 @@ const runtime = {
           const selector = args[args.indexOf('-f') + 1]
           const id = Number(jobMarker.slice(5, -1))
           child.stdout.write('[download] 20% APPLAN2_PROGRESS:{invalid json\r\n')
-          const progress = (format, bytes, suffix) => child.stdout.write('[download] 100% ' +
+          const progress = (format, bytes, suffix, status = 'finished', total = bytes) => child.stdout.write('[download] 100% ' +
             'APPLAN2_FORMAT:' + JSON.stringify(format) + ' APPLAN2_PROGRESS:' + JSON.stringify({
-              status: 'finished', filename: output + suffix, downloaded_bytes: bytes, total_bytes: bytes
+              status, filename: output + suffix, downloaded_bytes: bytes, total_bytes: total
             }) + '\n')
           if (selector.includes('+')) {
+            if (runtime.checkLiveRate) {
+              progress('397', 10000, '.video', 'downloading', 30000)
+              const baseline = (await invoke(controller.getActiveDownloadProgressController)).data.data.find((row) => row.id === id)
+              assert.equal(baseline.speed, null)
+              await new Promise((resolve) => setTimeout(resolve, 300))
+              progress('397', 20000, '.video', 'downloading', 30000)
+              const advancing = (await invoke(controller.getActiveDownloadProgressController)).data.data.find((row) => row.id === id)
+              assert.equal(advancing.attempt, baseline.attempt)
+              assert.ok(advancing.sequence > baseline.sequence)
+              assert.equal(advancing.bytes, 20000)
+              assert.equal(advancing.total, 45000)
+              assert.ok(advancing.speed > 0)
+              assert.equal(advancing.eta, Math.ceil(25000 / advancing.speed))
+            }
             progress('397', 30000, '.video')
             const first = await invoke(controller.getActiveDownloadProgressController)
             const transfer = first.data.data.find((row) => row.id === id)
@@ -299,16 +319,20 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
     const count = 200
     async function measure(coalesced) {
       let writes = 0
+      let inFlight = 0
+      let maxInFlight = 0
       let release
       let first
       const blocked = new Promise((resolve) => { release = resolve })
       const began = new Promise((resolve) => { first = resolve })
       const write = async ({ progress }) => {
+        maxInFlight = Math.max(maxInFlight, ++inFlight)
         if (++writes === 1) {
           first()
           await blocked
         }
         await sequelize.query('UPDATE checkpoint_fixture SET value = ?', { replacements: [progress] })
+        inFlight--
       }
       const latest = createProgressCheckpoint(write)
       let ordered = Promise.resolve()
@@ -326,13 +350,37 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
       const flushMs = Math.round(performance.now() - start)
       const [[row]] = await sequelize.query('SELECT value FROM checkpoint_fixture')
       assert.equal(row.value, count)
-      return { writeCount: writes, flushMs, pendingDepth: coalesced ? 1 : count - 1 }
+      assert.equal(maxInFlight, 1)
+      return { writeCount: writes, flushMs, maxInFlight, finalValue: row.value, pendingDepth: coalesced ? 1 : count - 1 }
     }
     const ordered = await measure(false)
     const coalesced = await measure(true)
     assert.equal(ordered.writeCount, 200)
     assert.equal(coalesced.writeCount, 2)
     console.log(JSON.stringify({ stage: 'sqlite_checkpoint_fixture', events: count, ordered, coalesced }))
+  })
+  await t.test('C1-DB SQLite persists a checkpoint arriving at worker release', async () => {
+    let writes = 0
+    const arrival = Promise.withResolvers()
+    const checkpoint = createProgressCheckpoint(async ({ progress }) => {
+      writes++
+      await sequelize.query('UPDATE checkpoint_fixture SET value = ?', { replacements: [progress] })
+      if (progress === 201) {
+        queueMicrotask(() => queueMicrotask(() => {
+          checkpoint.schedule({ progress: 202 })
+          arrival.resolve()
+        }))
+      }
+    })
+    const start = performance.now()
+    checkpoint.schedule({ progress: 201 })
+    await arrival.promise
+    assert.equal(await checkpoint.flush(), null)
+    const flushMs = performance.now() - start
+    const [[row]] = await sequelize.query('SELECT value FROM checkpoint_fixture')
+    assert.equal(row.value, 202)
+    assert.equal(writes, 2)
+    console.log(JSON.stringify({ stage: 'sqlite_release_boundary', inputs: 2, writes, finalValue: row.value, flushMs }))
   })
   await MediaItem.create({ source_url: sourceUrl, platform: 'youtube', title: 'Controlled fixture' })
   queue.setExecutorForTesting(async () => {})
@@ -389,7 +437,13 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
   const timings = new Map()
   service.setExecutionHooksForTesting({ onEditingTiming: (stage, elapsed) => timings.set(stage, elapsed) })
   const admittedAt = performance.now()
-  const result = await service.executeDownloadJob(id, { requestAt: admittedAt, queuedAt: admittedAt })
+  runtime.checkLiveRate = true
+  let result
+  try {
+    result = await service.executeDownloadJob(id, { requestAt: admittedAt, queuedAt: admittedAt })
+  } finally {
+    runtime.checkLiveRate = false
+  }
   service.resetExecutionHooksForTesting()
   assert.equal(runtime.doubleError, undefined)
   assert.deepEqual(runtime.calls.map((call) => call[1]), [tools['yt-dlp'], tools.ffmpeg])
@@ -419,6 +473,22 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
   runtime.badOutput = false
   assert.equal((await DownloadJob.findByPk(bad.data.data.id)).status, 'failed')
   assert.equal(await DownloadFile.count({ where: { download_job_id: bad.data.data.id } }), 0)
+
+  await t.test('C1-DB required durable write failure blocks job completion', async () => {
+    const blocked = await create(body)
+    assert.equal(blocked.code, 201)
+    const id = blocked.data.data.id
+    assert.ok(Number.isSafeInteger(id))
+    await sequelize.query(`CREATE TEMP TRIGGER c1_reject_checkpoint BEFORE UPDATE OF downloaded_bytes
+      ON download_jobs WHEN OLD.id = ${id} AND NEW.downloaded_bytes > 0
+      BEGIN SELECT RAISE(ABORT, 'C1 synthetic checkpoint error'); END`)
+    await assert.rejects(() => service.executeDownloadJob(id))
+    const job = await DownloadJob.findByPk(id)
+    assert.equal(job.status, 'failed')
+    assert.equal(job.downloaded_bytes, 0)
+    assert.equal(await DownloadFile.count({ where: { download_job_id: id } }), 0)
+    assert.equal(service.getActiveDownloadProcess(id), null)
+  })
 
   const refused = await create(body)
   runtime.rejectAcquisition = true
@@ -525,7 +595,31 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
     runtime.rangeFailures = 1
     const firstCount = dispatch().length
     const first = await makeJob()
-    const result = await service.executeDownloadJob(first.id)
+    runtime.captureRangeChild = true
+    runtime.rangeJobId = first.id
+    let retryObserved = false
+    service.setExecutionHooksForTesting({
+      async beforePrepareWorkspace({ jobId }) {
+        if (jobId !== first.id || !runtime.rangeChild) return
+        runtime.rangeChild.stdout.write('[download] 75% APPLAN2_FORMAT:"397" ' +
+          'APPLAN2_PROGRESS:{"status":"downloading","downloaded_bytes":99999}\n')
+        const row = (await invoke(controller.getActiveDownloadProgressController)).data.data
+          .find((entry) => entry.id === first.id)
+        assert.ok(row.attempt > runtime.rangeAttempt)
+        assert.equal(row.bytes, 0)
+        assert.equal(row.speed, null)
+        assert.equal(row.eta, null)
+        retryObserved = true
+      }
+    })
+    let result
+    try {
+      result = await service.executeDownloadJob(first.id)
+    } finally {
+      runtime.captureRangeChild = false
+      service.resetExecutionHooksForTesting()
+    }
+    assert.equal(retryObserved, true)
     assert.equal(result.job.status, 'completed')
     assert.equal(result.job.video_download_mode, 'editing')
     const [previousArgs, retryArgs] = dispatch().slice(firstCount)

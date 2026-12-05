@@ -23,6 +23,7 @@ export function formatDownloadSpeed(bytesPerSec) {
   if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) {
     return '—'
   }
+  if (bytesPerSec < 1) return '<1 B/s'
   return `${formatBytes(bytesPerSec, 1)}/s`
 }
 

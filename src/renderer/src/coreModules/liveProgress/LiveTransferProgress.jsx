@@ -37,7 +37,7 @@ export default function LiveTransferProgress({ item }) {
           bytes > 0 ? `${formatBytes(bytes)} downloaded` : label}</span>
         {percent !== null && <span className="font-bold text-text">{source.confidence === 'estimated' ? '~' : ''}{percent}%</span>}
       </div>
-      <progress aria-label="Network transfer" max={100} value={percent ?? undefined} className="h-1.5 w-full accent-primary" />
+      <progress aria-label="Network transfer" max={100} value={percent ?? undefined} className="download-progress-bar h-1.5 w-full" />
       <div className="flex items-center justify-between gap-2">
         <span>{source?.speed > 0 ? formatDownloadSpeed(source.speed) : label}</span>
         <span>{eta ? `${eta} remaining` : !preparing ? total === null ? 'Total size unavailable' : 'ETA unavailable' : null}</span>

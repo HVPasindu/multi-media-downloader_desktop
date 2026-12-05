@@ -1747,18 +1747,7 @@ export default function DownloaderPage() {
                               </span>
                               <span className="text-text font-bold">{item.progress}%</span>
                             </div>
-                            <div className="w-full h-1.5 rounded-full bg-surface-elevated overflow-hidden">
-                              <div
-                                className={`h-full rounded-full transition-all duration-300 ${
-                                  isPaused
-                                    ? 'bg-purple-500/80'
-                                    : isInterrupted
-                                      ? 'bg-amber-400/80'
-                                      : 'theme-accent-gradient-2'
-                                }`}
-                                style={{ width: `${item.progress}%` }}
-                              />
-                            </div>
+                            <progress aria-label="Download progress" max={100} value={item.progress} className="download-progress-bar h-1.5 w-full" />
                             {isPaused ? (
                               <div className="text-[10px] text-purple-400 font-medium flex items-center gap-1.5">
                                 <Pause className="w-3 h-3" />
