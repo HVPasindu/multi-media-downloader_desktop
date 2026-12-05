@@ -23,7 +23,7 @@ import { isEditingJob } from './videoCompatibility/videoDownloadMode.js'
 // Maximum number of download jobs running at once
 const MAX_CONCURRENT_DOWNLOADS = 2
 
-// FIFO list of waiting download job IDs
+// FIFO list of waiting download jobs and same-process timing origins
 const waitingJobIds = []
 
 // Prevent scheduling the same job ID more than once
@@ -68,13 +68,13 @@ function processDownloadQueue() {
     activeDownloadCount < MAX_CONCURRENT_DOWNLOADS &&
     waitingJobIds.length > 0
   ) {
-    const jobId = waitingJobIds.shift()
+    const { id: jobId, queuedAt, requestAt } = waitingJobIds.shift()
 
     // Reserve an execution slot immediately
     activeDownloadCount += 1
 
     void Promise.resolve()
-      .then(() => (overrideExecutor || executeDownloadJob)(jobId))
+      .then(() => overrideExecutor ? overrideExecutor(jobId) : executeDownloadJob(jobId, { queuedAt, requestAt }))
       .catch((error) => {
         if (error?.name === 'DownloadCancelledError') {
           console.log(`[queue] Download Job ${jobId} was cancelled`)
@@ -113,7 +113,7 @@ function processDownloadQueue() {
   }
 }
 
-export function enqueueDownloadJob(jobId) {
+export function enqueueDownloadJob(jobId, requestAt) {
   if (!Number.isSafeInteger(jobId) || jobId <= 0) {
     throw new Error('A valid Download Job ID is required')
   }
@@ -129,7 +129,7 @@ export function enqueueDownloadJob(jobId) {
   }
 
   scheduledJobIds.add(jobId)
-  waitingJobIds.push(jobId)
+  waitingJobIds.push({ id: jobId, queuedAt: performance.now(), requestAt })
 
   // Start available jobs without blocking the caller
   processDownloadQueue()
@@ -206,7 +206,7 @@ export async function cancelDownloadJob(jobId) {
         }
       }
 
-      const queueIndex = waitingJobIds.indexOf(jobId)
+      const queueIndex = waitingJobIds.findIndex(({ id }) => id === jobId)
       if (queueIndex !== -1) {
         waitingJobIds.splice(queueIndex, 1)
       }
@@ -264,7 +264,7 @@ export async function cancelDownloadJob(jobId) {
         }
       }
 
-      const queueIndex = waitingJobIds.indexOf(jobId)
+      const queueIndex = waitingJobIds.findIndex(({ id }) => id === jobId)
       if (queueIndex !== -1) {
         waitingJobIds.splice(queueIndex, 1)
       }
@@ -321,7 +321,7 @@ export async function cancelDownloadJob(jobId) {
           message: cleanErr.message || 'Temporary file cleanup failed'
         }
       }
-      const queueIndex = waitingJobIds.indexOf(jobId)
+      const queueIndex = waitingJobIds.findIndex(({ id }) => id === jobId)
 
       if (queueIndex !== -1) {
         // Remove from the in-memory waiting list immediately
@@ -355,7 +355,7 @@ export async function cancelDownloadJob(jobId) {
         }
 
         // If guarded update failed (race with job execution starting), restore position
-        waitingJobIds.splice(queueIndex, 0, jobId)
+        waitingJobIds.splice(queueIndex, 0, { id: jobId, queuedAt: performance.now() })
       }
 
       // Re-check status in database in case it transitioned to 'downloading'
@@ -507,7 +507,7 @@ export async function pauseDownloadJob(jobId) {
     // 3. Handle Interrupted Job (manual pause prevents auto-resume on network restore)
     if (job.status === 'interrupted') {
       clearJobRetryState(jobId)
-      const queueIndex = waitingJobIds.indexOf(jobId)
+      const queueIndex = waitingJobIds.findIndex(({ id }) => id === jobId)
       if (queueIndex !== -1) {
         waitingJobIds.splice(queueIndex, 1)
       }
@@ -537,7 +537,7 @@ export async function pauseDownloadJob(jobId) {
 
     // 4. Handle Queued Job
     if (job.status === 'queued') {
-      const queueIndex = waitingJobIds.indexOf(jobId)
+      const queueIndex = waitingJobIds.findIndex(({ id }) => id === jobId)
 
       if (queueIndex !== -1) {
         waitingJobIds.splice(queueIndex, 1)
@@ -567,7 +567,7 @@ export async function pauseDownloadJob(jobId) {
         }
 
         // If update failed (race with job execution starting), restore position
-        waitingJobIds.splice(queueIndex, 0, jobId)
+        waitingJobIds.splice(queueIndex, 0, { id: jobId, queuedAt: performance.now() })
       }
 
       // Re-check status in database in case it transitioned to 'downloading'
@@ -853,7 +853,7 @@ export function getQueueStatus() {
     activeJobs: activeDownloadCount,
     waitingCount: waitingJobIds.length,
     waitingJobs: waitingJobIds.length,
-    waitingJobIds: [...waitingJobIds],
+    waitingJobIds: waitingJobIds.map(({ id }) => id),
     scheduledJobIds: [...scheduledJobIds]
   }
 }

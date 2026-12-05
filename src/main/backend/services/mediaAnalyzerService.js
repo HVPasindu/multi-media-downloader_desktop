@@ -230,7 +230,7 @@ export function resetAnalyzerForTesting() {
   testAnalyzer = null
 }
 
-export async function analyzeMedia(sourceUrl, { toolchain, refreshPartial = false } = {}) {
+export async function analyzeMedia(sourceUrl, { toolchain, refreshPartial = false, timingObserver } = {}) {
   if (testAnalyzer) {
     return await testAnalyzer(sourceUrl, { toolchain, refreshPartial })
   }
@@ -252,11 +252,13 @@ export async function analyzeMedia(sourceUrl, { toolchain, refreshPartial = fals
   // 1. Check in-memory metadata cache (10m TTL)
   const cached = metadataCache.get(cacheKey)
   if (cached && Date.now() < cached.expiresAt && !(refreshPartial && cached.partial)) {
+    timingObserver?.('analysis_cache_hit', 0)
     return cached.data
   }
 
   // 2. Deduplicate simultaneous in-flight requests for the same URL
   if (pendingAnalysisPromises.has(cacheKey)) {
+    timingObserver?.('analysis_cache_join', 0)
     return await pendingAnalysisPromises.get(cacheKey)
   }
 
@@ -280,6 +282,7 @@ export async function analyzeMedia(sourceUrl, { toolchain, refreshPartial = fals
   }
 
   // 4. Create and register the in-flight extraction promise
+  timingObserver?.(refreshPartial && cached?.partial ? 'analysis_cache_refresh' : 'analysis_cache_miss', 0)
   const analysisPromise = (async () => {
     try {
       // Step 04.43 - Resolve executable and runtime for packaged/dev environment

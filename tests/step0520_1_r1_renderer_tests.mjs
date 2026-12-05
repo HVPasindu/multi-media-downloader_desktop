@@ -128,3 +128,68 @@ test('R3-PROG-008–012 Recent Downloads and Downloads share processing and acti
     env.clearTrackedTimers()
   }
 })
+
+test('C-UI active pages use authoritative bytes, speed, ETA and stage instead of job percent', async (t) => {
+  t.mock.method(globalThis, 'fetch', () => { throw Error('Unexpected network request') })
+  const env = rendererEnv = await setupRendererTestEnvironment()
+  const { default: DownloaderPage } = await import('../src/renderer/src/pages/DownloaderPage.jsx')
+  const { default: DownloadsPage } = await import('../src/renderer/src/pages/DownloadsPage.jsx')
+  const { MemoryRouter } = await import('react-router-dom')
+  const { reconcileLiveProgress } = await import('../src/renderer/src/coreModules/liveProgress/useLiveDownloadProgress.js')
+  const active = { id: 87, status: 'downloading', output_format: 'mp4', video_download_mode: 'original',
+    progress: 10, quality: '720p', downloaded_bytes: 85 * 1048576, total_bytes: 273049190,
+    media: { id: 1, title: 'Live fixture', platform: 'youtube' } }
+  const base = { id: 87, attempt: 1, sequence: 1, stage: 'downloading', bytes: active.downloaded_bytes,
+    total: active.total_bytes, confidence: 'exact', percent: 32.6, finished: false, speed: 8598323,
+    eta: 22, age: 0, stalled: false, processing: null }
+  assert.equal(reconcileLiveProgress(new Map([[87, base]]), [{ ...base, sequence: 0 }]).get(87), base)
+  const delays = []
+  for (const Page of [DownloaderPage, DownloadsPage]) {
+    const bridge = createMockWindowApi({ jobs: [active] })
+    const request = bridge.api.request
+    let snapshot = base
+    let reads = 0
+    let unavailable = false
+    env.window.api = { ...bridge.api, request: (args) => {
+      if (args.path !== '/api/downloads/progress') return request(args)
+      reads++
+      if (unavailable) return Promise.resolve({ ok: false })
+      return Promise.resolve({ ok: true, data: { success: true, data: [snapshot] } })
+    } }
+    const { root, container } = await renderStrict(env,
+      env.React.createElement(MemoryRouter, null, env.React.createElement(Page)))
+    try {
+      const meter = await waitForDom(env, () => {
+        const node = container.querySelector('progress[aria-label="Network transfer"]')
+        return node?.value === 32.6 && node
+      })
+      assert.match(meter.parentElement.textContent, /85 MB \/ 260.4 MB/)
+      assert.match(meter.parentElement.textContent, /8.2 MB\/s/)
+      assert.match(meter.parentElement.textContent, /22 seconds remaining/)
+      assert.doesNotMatch(meter.parentElement.textContent, /10%/)
+      for (let id = 2; id <= 4; id++) {
+        const start = performance.now()
+        snapshot = { ...base, sequence: id, percent: 32 + id }
+        await waitForDom(env, () => meter.value === 32 + id)
+        delays.push(Math.round(performance.now() - start))
+      }
+      unavailable = true
+      await waitForDom(env, () => meter.parentElement.textContent.includes('Waiting for transfer'))
+      assert.equal(meter.value, 36)
+      assert.doesNotMatch(meter.parentElement.textContent, /MB\/s|seconds remaining/)
+      unavailable = false
+      snapshot = { ...base, sequence: 5, total: null, percent: null, speed: null, eta: null }
+      await waitForDom(env, () => meter.position === -1)
+      assert.match(meter.parentElement.textContent, /Total size unavailable/)
+      snapshot = { ...base, sequence: 6, finished: true, stage: 'merging', percent: 100, eta: null }
+      await waitForDom(env, () => container.querySelector('progress[aria-label="Merging streams"]'))
+      assert.equal(container.querySelectorAll('button[title="Pause download"]').length, 0)
+      assert.equal(container.querySelectorAll('button[title="Cancel download"]').length, 1)
+      assert.ok(reads >= 6)
+    } finally {
+      await unmountStrict(env, root)
+      env.clearTrackedTimers()
+    }
+  }
+  console.log(JSON.stringify({ stage: 'mock_snapshot_to_render', delays }))
+})

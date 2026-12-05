@@ -11,7 +11,8 @@ import {
   retryDownloadJobController,
   deleteDownloadHistoryController,
   clearDownloadHistoryController,
-  getDownloadSummaryController
+  getDownloadSummaryController,
+  getActiveDownloadProgressController
 } from '../controllers/downloadController.js'
 
 const router = Router()
@@ -24,6 +25,7 @@ router.post('/check-duplicate', checkDownloadDuplicateController)
 
 // Get aggregate download and history summary metrics
 router.get('/summary', getDownloadSummaryController)
+router.get('/progress', getActiveDownloadProgressController)
 
 // Get recent download history
 router.get('/', listDownloadJobsController)

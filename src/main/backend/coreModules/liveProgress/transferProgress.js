@@ -1,0 +1,137 @@
+const SAFE_ID = /^[a-z0-9][a-z0-9_-]{0,79}$/i
+export const isByteCount = (value) => Number.isSafeInteger(value) && value >= 0
+const isTotal = (value) => isByteCount(value) && value > 0
+const SAMPLE_MS = 250
+const STALE_MS = 3000
+let nextAttempt = 0
+
+export function readProgressFormatId(line, progressIndex) {
+  const marker = 'APPLAN2_FORMAT:'
+  const start = line.indexOf(marker)
+  if (start < 0 || start >= progressIndex) return null
+  const match = /^"([a-z0-9][a-z0-9_-]{0,79})"\s*$/i.exec(line.slice(start + marker.length, progressIndex))
+  return match?.[1] ?? null
+}
+
+export function createTransferProgress(retainedOffset = 0, now = () => performance.now()) {
+  const attempt = ++nextAttempt
+  const offset = isByteCount(retainedOffset) ? retainedOffset : 0
+  let stage = 'preparing'
+  let records = []
+  let observed = false
+  let unattributed = 0
+  let ambiguous = false
+  let finished = false
+  let sequence = 0
+  let lastPublished = -Infinity
+  let lastBytesAt = null
+  let firstBytesAt = null
+  let sample = null
+  let highWater = offset
+  let speed = null
+  let published = null
+  let dirty = false
+
+  function publish(time, force = false) {
+    if (!force && time - lastPublished < SAMPLE_MS) {
+      dirty = true
+      return
+    }
+    dirty = false
+    const sum = records.reduce((total, item) => total + item.bytes, 0)
+    const bytes = Math.max(offset, unattributed, isByteCount(sum) ? sum : 0)
+    const offsetAccountedFor = offset === 0 || records.length === 1 || records.every((r) => r.seen)
+    const known = observed && !ambiguous && offsetAccountedFor && records.length > 0 &&
+      records.every((r) => isTotal(r.total))
+    const sumTotal = known ? records.reduce((total, r) => total + r.total, 0) : null
+    const total = isTotal(sumTotal) && sumTotal >= bytes ? sumTotal : null
+    const confidence = total === null ? 'unknown' : records.some((r) => r.estimated) ? 'estimated' : 'exact'
+    const percent = finished ? 100 : total && stage === 'downloading'
+      ? Math.min(99.9, Math.round((bytes / total) * 1000) / 10) : null
+    const seconds = total > bytes && speed > 0 && stage === 'downloading' ? Math.ceil((total - bytes) / speed) : null
+    published = { attempt, sequence: ++sequence, stage, bytes, total, confidence, percent, finished,
+      speed: stage === 'downloading' ? speed : null, eta: isTotal(seconds) ? seconds : null }
+    lastPublished = time
+  }
+
+  function setStage(next) {
+    if (stage === next) return
+    stage = next
+    if (next !== 'downloading') speed = null
+    publish(now(), true)
+  }
+
+  publish(now(), true)
+  return {
+    select(transfer) {
+      records = (transfer?.streams ?? []).slice(0, 2).map(({ id, size }) => ({
+        id, bytes: 0, total: size?.bytes, estimated: size?.confidence === 'estimated',
+        nativeExact: false, seen: false, done: false
+      }))
+      publish(now(), true)
+    },
+    consume(event, id) {
+      if (finished || (event.status !== 'downloading' && event.status !== 'finished') ||
+          !isByteCount(event.downloaded_bytes) || records.length === 0) return false
+      const validId = typeof id === 'string' && SAFE_ID.test(id)
+      const record = records.length === 1 && (!validId || !records[0].id)
+        ? records[0] : validId ? records.find((r) => r.id === id) : null
+      if (!record) {
+        ambiguous = true
+        unattributed = Math.max(unattributed, event.downloaded_bytes)
+      } else {
+        if (record.done || event.downloaded_bytes < record.bytes) return false
+        const aggregate = records.reduce((sum, r) => sum + (r === record ? event.downloaded_bytes : r.bytes), 0)
+        if (!isByteCount(aggregate)) return false
+        if (!record.id && validId) record.id = id
+        record.seen = true
+        record.bytes = event.downloaded_bytes
+        record.done = event.status === 'finished'
+        if (isTotal(event.total_bytes)) {
+          record.total = event.total_bytes
+          record.estimated = false
+          record.nativeExact = true
+        } else if (!record.nativeExact && isTotal(event.total_bytes_estimate)) {
+          record.total = event.total_bytes_estimate
+          record.estimated = true
+        }
+      }
+      observed = true
+      const time = now()
+      const bytes = Math.max(offset, unattributed, records.reduce((sum, r) => sum + r.bytes, 0))
+      if (event.downloaded_bytes > 0 && firstBytesAt === null) firstBytesAt = time
+      const advanced = bytes > highWater
+      if (!ambiguous && (!sample || (advanced && time - lastBytesAt >= STALE_MS))) {
+        sample = { bytes, time }
+        speed = null
+      } else if (!ambiguous && bytes > sample.bytes && time - sample.time >= SAMPLE_MS) {
+        const measured = (bytes - sample.bytes) * 1000 / (time - sample.time)
+        speed = Math.min(Number.MAX_SAFE_INTEGER, Math.round(speed === null ? measured : speed * 0.35 + measured * 0.65))
+        sample = { bytes, time }
+      }
+      if (lastBytesAt === null || advanced) lastBytesAt = time
+      highWater = Math.max(highWater, bytes)
+      if (ambiguous) speed = null
+      const changedStage = stage !== 'downloading'
+      stage = 'downloading'
+      publish(time, changedStage || event.status === 'finished' || (published.speed !== null && speed === null))
+      return !ambiguous && records.every((r) => r.done)
+    },
+    finish(next) {
+      const newlyFinished = !finished
+      finished = true
+      if (stage !== next) setStage(next)
+      else if (newlyFinished) publish(now(), true)
+    },
+    setStage,
+    firstBytesAt: () => firstBytesAt,
+    lastBytesAt: () => lastBytesAt,
+    snapshot() {
+      const time = now()
+      if (dirty) publish(time)
+      const age = lastBytesAt === null ? null : Math.max(0, Math.round(time - lastBytesAt))
+      const stalled = stage === 'downloading' && age !== null && age >= STALE_MS
+      return { ...published, age, stalled, ...(stalled ? { speed: null, eta: null } : {}) }
+    }
+  }
+}

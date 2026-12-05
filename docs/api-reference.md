@@ -571,3 +571,8 @@ Execute the automated contract test suite with the isolated Electron mock loader
 ```bash
 node --loader file:///C:/Users/hvpmj/.gemini/antigravity/brain/9a69517e-1cad-4889-9340-cb25557cd165/scratch/electron_mock_loader.mjs tests/api_contract_tests.js
 ```
+# Live download progress
+
+`GET /api/downloads/progress` uses the existing local bearer authentication and IPC bridge. It returns `{ success: true, data: [...] }` with up to two active attempts. No history lookup is performed. The job `id`, `attempt` and `sequence` order snapshots for display. They grant no process or job privileges.
+
+`bytes` and `total` describe retained transfer bytes. `confidence` is `exact`, `estimated` or `unknown`. An unknown `total` or `percent` is `null`. `speed` is bytes per second, and `eta` is approximate remaining transfer time in seconds. Both can be `null`. `age` is milliseconds since the last observed byte advance and `stalled` invalidates speed and ETA. `stage`, `finished` and optional R3 `processing` distinguish transfer from subsequent work. A transfer percentage of 100 means evidence of transfer completion. The existing durable status and verified file still determine successful job completion.

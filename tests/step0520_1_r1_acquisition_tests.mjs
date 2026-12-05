@@ -10,6 +10,7 @@ import { Sequelize } from 'sequelize'
 import { runMigrations } from '../src/main/backend/migrations/index.js'
 import { initializeModels } from '../src/main/backend/models/index.js'
 import { selectEditingFormat } from '../src/main/backend/services/videoCompatibility/compatibleFormatSelector.js'
+import { createProgressCheckpoint } from '../src/main/backend/coreModules/liveProgress/progressCheckpoint.js'
 import { normalizeDownloadJob } from '../src/renderer/src/utils/downloadPresentation.js'
 import { getFriendlyErrorInfo } from '../src/renderer/src/utils/errorPresentation.js'
 import {
@@ -62,15 +63,25 @@ const runtime = {
           const output = join(parent, 'acquired ' + jobMarker + '.mp4')
           await copyFile(av1, output, 1)
           if (runtime.solverWarning) child.stderr.write(runtime.solverWarning)
-          child.stdout.write('[download] 100% APPLAN2_PROGRESS:' + JSON.stringify({
-            status: 'finished', filename: output, downloaded_bytes: 45000, total_bytes: 45000
-          }) + '\n')
-          if (args[args.indexOf('-f') + 1].includes('+')) {
+          const selector = args[args.indexOf('-f') + 1]
+          const id = Number(jobMarker.slice(5, -1))
+          child.stdout.write('[download] 20% APPLAN2_PROGRESS:{invalid json\r\n')
+          const progress = (format, bytes, suffix) => child.stdout.write('[download] 100% ' +
+            'APPLAN2_FORMAT:' + JSON.stringify(format) + ' APPLAN2_PROGRESS:' + JSON.stringify({
+              status: 'finished', filename: output + suffix, downloaded_bytes: bytes, total_bytes: bytes
+            }) + '\n')
+          if (selector.includes('+')) {
+            progress('397', 30000, '.video')
+            const first = await invoke(controller.getActiveDownloadProgressController)
+            const transfer = first.data.data.find((row) => row.id === id)
+            assert.equal(transfer.percent, 66.7)
+            assert.equal(transfer.finished, false)
+            assert.equal(service.getActiveDownloadProcess(id).phase, 'downloading')
+            progress('140', 15000, '.audio')
             child.stdout.write('APPLAN2_POSTPROCESS:{"status":"started","postprocessor":"Merger"}\n')
-            const id = Number(jobMarker.slice(5, -1))
             assert.deepEqual(service.getEditingProcessing({ id, status: 'downloading', output_format: 'mp4',
               video_download_mode: 'editing' }), { stage: 'merging', percent: null })
-          }
+          } else progress(null, 45000, '')
           child.stdout.write('APPLAN2_FINAL_FILE:' + output + '\n')
         } else {
           assert.equal(args[1], tools.ffmpeg)
@@ -85,6 +96,12 @@ const runtime = {
           const polling = await invoke(controller.listDownloadJobsController, null, { query: {} })
           const visible = polling.data.data.find((entry) => entry.id === job.id)
           assert.deepEqual(visible.processing, { stage: 'converting_video', percent: 65 })
+          const live = (await invoke(controller.getActiveDownloadProgressController)).data.data.find((row) => row.id === job.id)
+          assert.equal(live.finished, true)
+          assert.equal(live.speed, null)
+          assert.equal(live.eta, null)
+          assert.deepEqual(live.processing, visible.processing)
+          assert.doesNotMatch(JSON.stringify(live), /APPLAN2|\.mp4|format_id|executionToken/)
           assert.equal(visible.downloaded_bytes, 45000)
           assert.equal(job.progress, 99)
           assert.equal(job.downloaded_bytes, 45000)
@@ -276,6 +293,47 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
   cleanup.setCleanupHandlerForTesting(() => ({ success: true }))
   await runMigrations(sequelize)
   const { MediaItem, DownloadJob, DownloadFile } = initializeModels(sequelize)
+  await t.test('C-DB controlled SQLite checkpoint pressure comparison', async () => {
+    await sequelize.query('CREATE TEMP TABLE checkpoint_fixture (value INTEGER NOT NULL)')
+    await sequelize.query('INSERT INTO checkpoint_fixture VALUES (0)')
+    const count = 200
+    async function measure(coalesced) {
+      let writes = 0
+      let release
+      let first
+      const blocked = new Promise((resolve) => { release = resolve })
+      const began = new Promise((resolve) => { first = resolve })
+      const write = async ({ progress }) => {
+        if (++writes === 1) {
+          first()
+          await blocked
+        }
+        await sequelize.query('UPDATE checkpoint_fixture SET value = ?', { replacements: [progress] })
+      }
+      const latest = createProgressCheckpoint(write)
+      let ordered = Promise.resolve()
+      const schedule = (progress) => {
+        if (coalesced) latest.schedule({ progress })
+        else ordered = ordered.then(() => write({ progress }))
+      }
+      schedule(1)
+      await began
+      for (let i = 2; i <= count; i++) schedule(i)
+      const start = performance.now()
+      release()
+      if (coalesced) assert.equal(await latest.flush(), null)
+      else await ordered
+      const flushMs = Math.round(performance.now() - start)
+      const [[row]] = await sequelize.query('SELECT value FROM checkpoint_fixture')
+      assert.equal(row.value, count)
+      return { writeCount: writes, flushMs, pendingDepth: coalesced ? 1 : count - 1 }
+    }
+    const ordered = await measure(false)
+    const coalesced = await measure(true)
+    assert.equal(ordered.writeCount, 200)
+    assert.equal(coalesced.writeCount, 2)
+    console.log(JSON.stringify({ stage: 'sqlite_checkpoint_fixture', events: count, ordered, coalesced }))
+  })
   await MediaItem.create({ source_url: sourceUrl, platform: 'youtube', title: 'Controlled fixture' })
   queue.setExecutorForTesting(async () => {})
   analyzer.setAnalyzerForTesting(async (url, options) => {
@@ -330,7 +388,8 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
 
   const timings = new Map()
   service.setExecutionHooksForTesting({ onEditingTiming: (stage, elapsed) => timings.set(stage, elapsed) })
-  const result = await service.executeDownloadJob(id)
+  const admittedAt = performance.now()
+  const result = await service.executeDownloadJob(id, { requestAt: admittedAt, queuedAt: admittedAt })
   service.resetExecutionHooksForTesting()
   assert.equal(runtime.doubleError, undefined)
   assert.deepEqual(runtime.calls.map((call) => call[1]), [tools['yt-dlp'], tools.ffmpeg])
@@ -347,6 +406,12 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
     'completion_lock_wait', 'completion_transaction', 'cleanup']) {
     assert.ok(timings.get(stage) >= 0, stage)
   }
+  for (const stage of ['request_to_queue', 'queue_wait', 'url_admission', 'media_analysis', 'source_selection',
+    'disk_space', 'workspace', 'launch_to_first_observed_bytes', 'observed_byte_activity_span', 'child_acquisition_elapsed']) {
+    assert.ok(timings.get(stage) >= 0, stage)
+  }
+  console.log(JSON.stringify({ stage: 'mock_lifecycle_timings_ms',
+    values: Object.fromEntries([...timings].map(([key, ms]) => [key, Math.round(ms * 10) / 10])) }))
 
   const bad = await create(body)
   runtime.badOutput = true

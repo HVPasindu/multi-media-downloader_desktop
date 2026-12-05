@@ -34,18 +34,19 @@ export function useDownloadsManager({
   const [initialFetchDone, setInitialFetchDone] = useState(false)
   const [error, setError] = useState(null)
 
-  const speedTrackerRef = useRef(new Map())
   const previousStatusesRef = useRef(new Map())
   const hasActiveRef = useRef(false)
-  const isFetchingRef = useRef(false)
+  const inFlightRef = useRef(null)
   const initialFetchDoneRef = useRef(false)
   const requestCountRef = useRef(0)
 
   const fetchJobs = useCallback(
     async (isMountedCheck) => {
-      if (isFetchingRef.current) return
-      isFetchingRef.current = true
       const requestId = ++requestCountRef.current
+      if (inFlightRef.current) await inFlightRef.current
+      if (!isMountedCheck() || requestId !== requestCountRef.current) return
+      let releaseRequest
+      inFlightRef.current = new Promise((resolve) => { releaseRequest = resolve })
 
       try {
         const filters = {
@@ -65,7 +66,7 @@ export function useDownloadsManager({
         if (response.ok && response.data?.success && Array.isArray(response.data.data)) {
           const rawJobs = response.data.data
           const normalized = rawJobs
-            .map((job) => normalizeDownloadJob(job, speedTrackerRef.current))
+            .map((job) => normalizeDownloadJob(job))
             .filter(Boolean)
 
           // Step 10 & Task 03: Only notify when a previously active job transitions to failed
@@ -109,6 +110,7 @@ export function useDownloadsManager({
             }
           }
 
+          if (!isMountedCheck() || requestId !== requestCountRef.current) return
           setDownloadsList(normalized)
           const reportedTotal = Number(response.data.pagination?.total)
           setTotal(Number.isSafeInteger(reportedTotal) ? reportedTotal : normalized.length)
@@ -137,8 +139,9 @@ export function useDownloadsManager({
           setError(errorInfo.message)
         }
       } finally {
+        inFlightRef.current = null
+        releaseRequest()
         if (requestId === requestCountRef.current) {
-          isFetchingRef.current = false
           if (isMountedCheck()) {
             setIsLoading(false)
             setInitialFetchDone(true)
@@ -150,7 +153,6 @@ export function useDownloadsManager({
   )
 
   const retry = useCallback(() => {
-    isFetchingRef.current = false
     setIsLoading(true)
     setError(null)
     initialFetchDoneRef.current = false
@@ -163,7 +165,6 @@ export function useDownloadsManager({
 
     const isMountedCheck = () => isMounted
 
-    isFetchingRef.current = false
 
     async function pollLoop() {
       await fetchJobs(isMountedCheck)
@@ -201,7 +202,6 @@ export function useDownloadsManager({
     initialFetchDone,
     error,
     retry,
-    total,
-    speedTrackerRef
+    total
   }
 }

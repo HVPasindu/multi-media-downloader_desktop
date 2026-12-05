@@ -1,9 +1,14 @@
 import {
   createDownloadJob,
   getEditingProcessing,
+  listActiveDownloadProgress,
   markDownloadJobFailed,
   SUPPORTED_MP3_BITRATES
 } from '../services/downloadService.js'
+
+export function getActiveDownloadProgressController(_req, res) {
+  return res.status(200).json({ success: true, data: listActiveDownloadProgress() })
+}
 
 import {
   listDownloadHistory,
@@ -49,6 +54,7 @@ function withEditingProcessing(job) {
 }
 
 export async function createDownloadJobController(req, res, next) {
+  const requestAt = performance.now()
   try {
     const { mediaItemId, outputFormat, quality, audioBitrateKbps } = req.body ?? {}
     const videoMode = readVideoMode(outputFormat, req.body?.videoDownloadMode, res)
@@ -214,7 +220,7 @@ export async function createDownloadJobController(req, res, next) {
 
       // Add the new download job to the managed queue
       try {
-        enqueueDownloadJob(newJob.id)
+        enqueueDownloadJob(newJob.id, requestAt)
       } catch (enqueueError) {
         try {
           await markDownloadJobFailed(newJob.id, enqueueError, 'queued')

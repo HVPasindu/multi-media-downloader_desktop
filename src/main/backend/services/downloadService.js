@@ -50,6 +50,9 @@ import { isEditingJob, normalizeVideoDownloadMode } from './videoCompatibility/v
 import { isExactEditingSelector, selectEditingFormat } from './videoCompatibility/compatibleFormatSelector.js'
 import { inspectEngineDiagnostics } from './mediaEngineCompatibility.js'
 import { describeTransfer } from '../coreModules/downloadOptimization/transferPolicy.js'
+import { createTransferProgress, readProgressFormatId, isByteCount } from '../coreModules/liveProgress/transferProgress.js'
+import { createLineReader } from '../coreModules/liveProgress/lineReader.js'
+import { createProgressCheckpoint } from '../coreModules/liveProgress/progressCheckpoint.js'
 import {
   convertEditingSource,
   isVerifiedEditingPublication,
@@ -187,6 +190,7 @@ export async function shutdownActiveDownloads({ timeoutMs = 5000 } = {}) {
         if (processEntry.childProcess && !processEntry.closed) {
           await gracefullyInterruptDownloadProcess(processEntry, timeoutMs)
         }
+        await processEntry.flushForShutdown?.()
       } catch (err) {
         console.error(`[download] Error interrupting job ${jobId} during shutdown:`, err)
       }
@@ -298,7 +302,7 @@ export function buildYtDlpArgs({
   jsRuntimeOption = 'node',
   ffmpegLocation = null,
   videoDownloadMode = 'original'
-}) {
+}, includeProgressIdentity = false) {
   if (typeof sourceUrl !== 'string' || !sourceUrl.trim()) {
     throw new Error('A valid source URL is required')
   }
@@ -331,7 +335,9 @@ export function buildYtDlpArgs({
 
     // Structured download progress output
     '--progress-template',
-    'download:[download] %(progress._percent_str)s APPLAN2_PROGRESS:%(progress.{status,downloaded_bytes,total_bytes,total_bytes_estimate,filename})j',
+    'download:[download] %(progress._percent_str)s ' +
+      (includeProgressIdentity ? 'APPLAN2_FORMAT:%(info.format_id)j ' : '') +
+      'APPLAN2_PROGRESS:%(progress.{status,downloaded_bytes,total_bytes,total_bytes_estimate,filename})j',
 
     // Structured post-processing events
     '--progress-template',
@@ -501,6 +507,8 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
           if (existingEntry) {
             processEntry.executionToken = existingEntry.executionToken
             processEntry.editingProcessing = existingEntry.editingProcessing
+            processEntry.liveProgress = existingEntry.liveProgress
+            processEntry.flushForShutdown = existingEntry.flushForShutdown
             processEntry.cancelRequested = Boolean(existingEntry.cancelRequested)
             processEntry.pauseRequested = Boolean(existingEntry.pauseRequested)
             processEntry.shutdownRequested = Boolean(existingEntry.shutdownRequested)
@@ -542,7 +550,6 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
         let solverFailed = false
         let formatUnavailable = false
         let resumeIncompatible = false
-        let stdoutBuffer = ''
         let finalFilePath = null
 
         const fileMarker = 'APPLAN2_FINAL_FILE:'
@@ -619,21 +626,12 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
           }
         }
 
+        const lines = createLineReader(handleOutputLine)
         child.stdout.setEncoding('utf8')
         child.stderr.setEncoding('utf8')
 
         // Read stdout safely, line by line
-        child.stdout.on('data', (chunk) => {
-          stdoutBuffer += chunk
-
-          const lines = stdoutBuffer.split(/\r?\n/)
-
-          stdoutBuffer = lines.pop() ?? ''
-
-          for (const line of lines) {
-            handleOutputLine(line)
-          }
-        })
+        child.stdout.on('data', lines.push)
 
         // Read errors and warnings
         child.stderr.on('data', (text) => {
@@ -685,9 +683,7 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
           processEntry.markClosed(exitCode, signal)
 
           // Process any remaining output FIRST (before checking exit status)
-          if (stdoutBuffer.trim()) {
-            handleOutputLine(stdoutBuffer)
-          }
+          lines.finish()
 
           if (processEntry.shutdownRequested) {
             settleReject(
@@ -1270,7 +1266,8 @@ function resolveMp4FormatSelector(availableFormats, requestedQuality) {
   )
 }
 
-export async function prepareDownloadJobExecution(jobId) {
+export async function prepareDownloadJobExecution(jobId, timingObserver) {
+  const timeStage = (stage, action) => timeEditingStage(timingObserver, stage, action)
   if (!Number.isInteger(jobId) || jobId <= 0) {
     throw new Error('A valid Download Job ID is required')
   }
@@ -1297,7 +1294,7 @@ export async function prepareDownloadJobExecution(jobId) {
 
   const mode = normalizeVideoDownloadMode(job.output_format, job.video_download_mode ?? undefined)
   let admission
-  if (mode !== 'editing') admission = await validateMediaUrl(media.source_url)
+  if (mode !== 'editing') admission = await timeStage('url_admission', () => validateMediaUrl(media.source_url))
 
   // Get the selected or default download folder
   const savedPath = await getSavedDownloadPath(AppSetting)
@@ -1320,7 +1317,7 @@ export async function prepareDownloadJobExecution(jobId) {
   if (mode === 'editing') {
     if (editingSource || existingValidFile) validateMediaUrlSyntax(media.source_url)
     else {
-      admission = await validateMediaUrl(media.source_url)
+      admission = await timeStage('url_admission', () => validateMediaUrl(media.source_url))
       editingTools = await resolveEditingAcquisitionTools()
     }
   }
@@ -1343,9 +1340,12 @@ export async function prepareDownloadJobExecution(jobId) {
   let transfer = job.output_format === 'mp3' ? describeTransfer({ outputFormat: 'mp3' }) : null
 
   if (job.output_format === 'mp4' && !editingSource && !(mode === 'editing' && existingValidFile)) {
-    const analysis = await analyzeMedia(media.source_url, { toolchain, refreshPartial: mode === 'editing' })
+    const analysis = await timeStage('media_analysis', () => analyzeMedia(media.source_url, {
+      toolchain, refreshPartial: mode === 'editing', timingObserver
+    }))
     const availableFormats = analysis.availableFormats ?? {}
 
+    const selectionAt = timingObserver ? performance.now() : 0
     const resolved = mode === 'editing'
       ? selectEditingFormat(availableFormats, job.quality, { partialExtraction: analysis.extractionStatus?.partial })
       : resolveMp4FormatSelector(availableFormats, job.quality)
@@ -1357,6 +1357,7 @@ export async function prepareDownloadJobExecution(jobId) {
     })
     mp4FormatSelector = resolved.selector
     estimatedRequiredBytes = resolved.estimatedRequiredBytes
+    timingObserver?.('source_selection', performance.now() - selectionAt)
   } else if (job.output_format === 'mp3') {
     if (Number.isFinite(media.duration_seconds) && media.duration_seconds > 0) {
       // Audio stream size estimation: duration (seconds) * bitrate (kbps * 1000 / 8)
@@ -1369,10 +1370,10 @@ export async function prepareDownloadJobExecution(jobId) {
   }
 
   // Step 04.37 - Insufficient disk space preflight detection
-  const diskCheck = await checkDownloadDiskSpace({
+  const diskCheck = await timeStage('disk_space', () => checkDownloadDiskSpace({
     downloadPath,
     estimatedRequiredBytes
-  })
+  }))
 
   if (!diskCheck.sufficient) {
     throw new DownloadError(
@@ -1382,7 +1383,7 @@ export async function prepareDownloadJobExecution(jobId) {
   }
 
   // Create a dedicated temporary workspace for this download job
-  const tempPath = await prepareJobTemporaryWorkspace(job.id, downloadPath)
+  const tempPath = await timeStage('workspace', () => prepareJobTemporaryWorkspace(job.id, downloadPath))
 
   if (editingSource || (mode === 'editing' && existingValidFile)) {
     return { jobId, downloadPath, tempPath, existingValidFile, editingSource, editingPlan }
@@ -1404,7 +1405,7 @@ export async function prepareDownloadJobExecution(jobId) {
     jsRuntimeOption: toolchain.jsRuntimeOption,
     ffmpegLocation,
     videoDownloadMode: mode
-  })
+  }, true)
 
   return {
     jobId: job.id,
@@ -1700,6 +1701,16 @@ export function getEditingProcessing(job) {
   return activeDownloadProcesses.get(job.id)?.editingProcessing?.current ?? null
 }
 
+export function listActiveDownloadProgress() {
+  const rows = []
+  for (const [id, entry] of activeDownloadProcesses) {
+    if (!entry.liveProgress || entry.cancelRequested || entry.pauseRequested || entry.shutdownRequested) continue
+    rows.push({ id, ...entry.liveProgress.snapshot(), processing: entry.editingProcessing?.current ?? null })
+    if (rows.length === 2) break
+  }
+  return rows
+}
+
 //save download file in downloadfile table
 export async function saveDownloadedFile(
   jobId,
@@ -1783,7 +1794,9 @@ export async function saveDownloadedFile(
 const RETRY_RANGE = Symbol('retryRange')
 
 export async function executeDownloadJob(jobId, options = {}) {
-  const result = await executeDownloadJobAttempt(jobId, { isResumeRetry: options?.isResumeRetry })
+  const result = await executeDownloadJobAttempt(jobId, {
+    isResumeRetry: options?.isResumeRetry, queuedAt: options?.queuedAt, requestAt: options?.requestAt
+  })
   if (!result?.[RETRY_RANGE]) return result
   // The first attempt's finally has now released ownership. Keep the existing queue slot.
   return executeDownloadJobAttempt(jobId, { isResumeRetry: true, previousAcquisition: result[RETRY_RANGE] })
@@ -1902,7 +1915,14 @@ async function executeDownloadJobAttempt(jobId, options) {
 
   // Main download lifecycle variables
   const editing = isEditingJob(claimedJob)
-  const timingObserver = editing && executionHooksForTesting?.onEditingTiming
+  const timingObserver = executionHooksForTesting?.onDownloadTiming ??
+    (editing ? executionHooksForTesting?.onEditingTiming : undefined)
+  if (timingObserver && Number.isFinite(options.queuedAt)) {
+    timingObserver('queue_wait', performance.now() - options.queuedAt)
+    if (Number.isFinite(options.requestAt)) timingObserver('request_to_queue', options.queuedAt - options.requestAt)
+  }
+  const live = createTransferProgress(claimedJob.downloaded_bytes)
+  startupEntry.liveProgress = live
   const timeStage = (stage, action) => timeEditingStage(timingObserver, stage, action)
   if (editing) startupEntry.editingProcessing = { current: null }
   const reportEditingStage = (stage, percent = null) => {
@@ -1924,7 +1944,6 @@ async function executeDownloadJobAttempt(jobId, options) {
   let editingSourceRetained = false
   let finalFilePath = null
   let verificationFailed = false
-  let progressWriteChain = Promise.resolve()
   let lastScheduledProgress = claimedJob.progress || 0
   let progressWriteError = null
   let lastScheduledBytes = claimedJob.downloaded_bytes || 0
@@ -1934,6 +1953,12 @@ async function executeDownloadJobAttempt(jobId, options) {
   let lastScheduledTotalIsEstimate = false
   let latestObservedTotalBytes = null
   let latestObservedTotalIsEstimate = false
+  const checkpoint = createProgressCheckpoint(async ({ progress, bytes }) => {
+    if (activeDownloadProcesses.get(jobId)?.executionToken !== executionToken) return
+    if (progress !== undefined) await updateDownloadJobProgress(jobId, progress)
+    if (bytes) await updateDownloadJobDownloadedBytes(jobId, ...bytes)
+  })
+  const flushProgress = async () => { progressWriteError = await checkpoint.flush() }
 
   const scheduleOverallProgress = (overallPercent) => {
     if (overallPercent === null) {
@@ -1953,17 +1978,7 @@ async function executeDownloadJobAttempt(jobId, options) {
 
     lastScheduledProgress = nextProgress
 
-    progressWriteChain = progressWriteChain
-      .then(async () => {
-        if (progressWriteError) {
-          return
-        }
-
-        await updateDownloadJobProgress(jobId, nextProgress)
-      })
-      .catch((error) => {
-        progressWriteError ??= error
-      })
+    checkpoint.schedule({ progress: nextProgress })
   }
 
   const scheduleDownloadedBytes = (
@@ -1979,6 +1994,7 @@ async function executeDownloadJobAttempt(jobId, options) {
 
     // Remember the latest observed network bytes
     latestObservedBytes = Math.max(latestObservedBytes, downloadedBytes)
+    downloadedBytes = latestObservedBytes
 
     if (Number.isFinite(totalBytes) && totalBytes > 0) {
       latestObservedTotalBytes = totalBytes
@@ -2022,22 +2038,12 @@ async function executeDownloadJobAttempt(jobId, options) {
     lastBytesWriteAt = now
 
     // Preserve the existing ordered database queue
-    progressWriteChain = progressWriteChain
-      .then(async () => {
-        if (progressWriteError) {
-          return
-        }
-
-        await updateDownloadJobDownloadedBytes(
-          jobId,
-          downloadedBytes,
-          currentTotalBytes,
-          currentTotalIsEstimate
-        )
-      })
-      .catch((error) => {
-        progressWriteError ??= error
-      })
+    checkpoint.schedule({ bytes: [downloadedBytes, currentTotalBytes, currentTotalIsEstimate] })
+  }
+  startupEntry.flushForShutdown = async () => {
+    scheduleDownloadedBytes(latestObservedBytes, true, latestObservedTotalBytes, latestObservedTotalIsEstimate)
+    await flushProgress()
+    if (progressWriteError) throw new DownloadError(DOWNLOAD_ERROR_CODES.DATABASE_ERROR)
   }
 
   let executionErrorPersisted = false
@@ -2056,7 +2062,7 @@ async function executeDownloadJobAttempt(jobId, options) {
     }
 
     try {
-      execution = await prepareDownloadJobExecution(jobId)
+      execution = await timeStage('preparation', () => prepareDownloadJobExecution(jobId, timingObserver))
 
       if (typeof executionHooksForTesting?.afterPrepareWorkspace === 'function') {
         await executionHooksForTesting.afterPrepareWorkspace({ jobId, execution, startupEntry })
@@ -2268,6 +2274,7 @@ async function executeDownloadJobAttempt(jobId, options) {
         )
         let completionResult
         try {
+          live.finish('saving')
           if (editing) reportEditingStage('saving')
           completionResult = await withCompletionWriteLock(async () => {
             return await getDatabase().transaction(
@@ -2326,7 +2333,11 @@ async function executeDownloadJobAttempt(jobId, options) {
       throw new DownloadError(DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE,
         'The available source changed before the fresh download could start.')
     }
-    const streamTracker = createMultiStreamProgressTracker()
+    live.select(execution.transfer)
+    let transferEnded = false
+    const streamTracker = createMultiStreamProgressTracker((event, id) => {
+      if (live.consume(event, id)) transferEnded = true
+    })
 
     // 6. Execute yt-dlp with MP3 and MP4 callbacks
     const acquisitionStarted = timingObserver ? performance.now() : null
@@ -2349,7 +2360,16 @@ async function executeDownloadJobAttempt(jobId, options) {
 
       // Structured output callback for both MP3 and MP4
       (line) => {
+        if (activeDownloadProcesses.get(jobId)?.executionToken !== executionToken) return
         const snapshot = streamTracker.consumeLine(line)
+        const started = snapshot?.postprocess?.status === 'started' && snapshot.postprocess.postprocessor
+        if (/^(?:FFmpeg)?Merger$/i.test(started || '') || line.startsWith('[Merger]')) {
+          live.finish('merging')
+          if (timingObserver) mergeStarted ??= performance.now()
+        } else if (claimedJob.output_format === 'mp3' &&
+            (/^(?:FFmpeg)?ExtractAudio$/i.test(started || '') || line.startsWith('[ExtractAudio]'))) {
+          live.finish('converting_audio')
+        }
 
         if (editing && startupEntry.editingProcessing.current?.stage !== 'merging' &&
             ((snapshot?.postprocess?.status === 'started' && /^(?:FFmpeg)?Merger$/i.test(snapshot.postprocess.postprocessor)) ||
@@ -2367,17 +2387,17 @@ async function executeDownloadJobAttempt(jobId, options) {
           return total + stream.downloadedBytes
         }, 0)
 
-        const allStreamsFinished =
-          snapshot.streams.length > 0 &&
-          snapshot.streams.every((stream) => stream.status === 'finished')
+        let allStreamsFinished = false
 
         // Transition to 'finalizing' phase when all streams complete so that
         // a concurrent Pause request can detect this and return 'already_finishing'
         // rather than interrupting yt-dlp's FFmpeg merge/post-process step.
-        if (allStreamsFinished) {
+        if (transferEnded) {
           const activeEntry = activeDownloadProcesses.get(jobId)
           if (activeEntry && activeEntry.phase === 'downloading') {
             activeEntry.phase = 'finalizing'
+            allStreamsFinished = true
+            live.finish('finishing_transfer')
           }
         }
 
@@ -2409,6 +2429,15 @@ async function executeDownloadJobAttempt(jobId, options) {
       }
     )
 
+    if (result.finalFilePath) live.finish(editing ? 'preparing' : 'verifying')
+    if (timingObserver && !execution.editingSource) {
+      const firstBytes = live.firstBytesAt()
+      if (firstBytes !== null) {
+        timingObserver('launch_to_first_observed_bytes', firstBytes - acquisitionStarted)
+        timingObserver('observed_byte_activity_span', Math.max(0, live.lastBytesAt() - firstBytes))
+      }
+      timingObserver('child_acquisition_elapsed', performance.now() - acquisitionStarted)
+    }
     if (editing) {
       reserveEditingFinalization()
       if (timingObserver && !execution.editingSource) {
@@ -2429,7 +2458,7 @@ async function executeDownloadJobAttempt(jobId, options) {
     )
 
     // Wait until all progress and byte writes finish
-    await timeStage('progress_flush', () => progressWriteChain)
+    await timeStage('progress_flush', flushProgress)
 
     if (progressWriteError) {
       throw progressWriteError
@@ -2533,6 +2562,7 @@ async function executeDownloadJobAttempt(jobId, options) {
     let savedFile = null
     let completedJob = null
 
+    live.setStage('saving')
     if (editing) reportEditingStage('saving')
 
     while (completionAttempt < MAX_COMPLETION_RETRIES) {
@@ -2624,7 +2654,7 @@ async function executeDownloadJobAttempt(jobId, options) {
     }
   } catch (error) {
     // Complete any pending progress database writes
-    await progressWriteChain
+    await flushProgress()
 
     // Step 04.38 - Remove invalid orphan output file if verification failed
     if (verificationFailed && finalFilePath && execution?.downloadPath) {
@@ -2643,7 +2673,7 @@ async function executeDownloadJobAttempt(jobId, options) {
       try {
         try {
           scheduleDownloadedBytes(latestObservedBytes, true)
-          await progressWriteChain
+          await flushProgress()
         } catch {
           // ignore flush error
         }
@@ -2778,7 +2808,7 @@ async function executeDownloadJobAttempt(jobId, options) {
       try {
         try {
           scheduleDownloadedBytes(latestObservedBytes, true)
-          await progressWriteChain
+          await flushProgress()
         } catch {
           // ignore flush error
         }
@@ -3356,6 +3386,7 @@ export async function updateDownloadJobDownloadedBytes(
             [Op.ne]: totalBytes
           }
         })
+        whereConditions.push({ total_bytes_is_estimate: { [Op.ne]: Boolean(totalBytesIsEstimate) } })
       }
 
       const [updatedCount] = await DownloadJob.update(updateFields, {
@@ -3404,7 +3435,7 @@ export function calculateOverallDownloadProgress(outputFormat, streamPercent) {
   return Math.round(overallPercent * 10) / 10
 }
 
-export function createMultiStreamProgressTracker() {
+export function createMultiStreamProgressTracker(onDownload) {
   // 1. Store each download stream separately
   const streams = new Map()
 
@@ -3422,7 +3453,7 @@ export function createMultiStreamProgressTracker() {
   return {
     consumeLine(line) {
       // 4. Validate input
-      if (typeof line !== 'string') {
+      if (typeof line !== 'string' || line.length > 64 * 1024) {
         return null
       }
 
@@ -3447,12 +3478,14 @@ export function createMultiStreamProgressTracker() {
           return null
         }
 
-        // Find previous progress for this stream
-        const previous = streams.get(data.filename)
+        const formatId = readProgressFormatId(line, downloadIndex)
+        const streamKey = formatId === null ? 'file:' + data.filename : 'format:' + formatId
+        if (!streams.has(streamKey) && streams.size >= 2) return null
+        const previous = streams.get(streamKey)
 
         // Extract downloaded bytes
         const downloadedBytes =
-          Number.isFinite(data.downloaded_bytes) && data.downloaded_bytes >= 0
+          isByteCount(data.downloaded_bytes)
             ? data.downloaded_bytes
             : (previous?.downloadedBytes ?? 0)
 
@@ -3479,7 +3512,7 @@ export function createMultiStreamProgressTracker() {
         const percent = parseYtDlpProgressLine(line)
 
         // Update only this stream's information
-        streams.set(data.filename, {
+        streams.set(streamKey, {
           filename: data.filename,
           status: typeof data.status === 'string' ? data.status : (previous?.status ?? 'unknown'),
           downloadedBytes,
@@ -3487,6 +3520,8 @@ export function createMultiStreamProgressTracker() {
           totalBytesIsEstimate,
           percent: percent ?? previous?.percent ?? null
         })
+
+        onDownload?.(data, formatId)
 
         return getSnapshot()
       }
