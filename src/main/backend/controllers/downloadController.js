@@ -1,5 +1,6 @@
 import {
   createDownloadJob,
+  getEditingProcessing,
   markDownloadJobFailed,
   SUPPORTED_MP3_BITRATES
 } from '../services/downloadService.js'
@@ -31,10 +32,28 @@ import {
 import { getDatabase } from '../config/database.js'
 import { analyzeMedia } from '../services/mediaAnalyzerService.js'
 import { validateMediaUrl } from '../services/mediaUrlSecurityService.js'
+import { normalizeVideoDownloadMode } from '../services/videoCompatibility/videoDownloadMode.js'
+import { selectEditingFormat } from '../services/videoCompatibility/compatibleFormatSelector.js'
+
+function readVideoMode(outputFormat, mode, res) {
+  try {
+    return { mode: normalizeVideoDownloadMode(outputFormat, mode) }
+  } catch (error) {
+    return { errorResponse: res.status(400).json({ success: false, message: error.message }) }
+  }
+}
+
+function withEditingProcessing(job) {
+  const processing = getEditingProcessing(job)
+  return processing ? { ...job, processing } : job
+}
 
 export async function createDownloadJobController(req, res, next) {
   try {
     const { mediaItemId, outputFormat, quality, audioBitrateKbps } = req.body ?? {}
+    const videoMode = readVideoMode(outputFormat, req.body?.videoDownloadMode, res)
+    if ('errorResponse' in videoMode) return videoMode.errorResponse
+    const videoDownloadMode = videoMode.mode
 
     // Validate the incoming request
     const invalidMediaId = !Number.isInteger(mediaItemId) || mediaItemId <= 0
@@ -79,6 +98,7 @@ export async function createDownloadJobController(req, res, next) {
       mediaItemId,
       outputFormat,
       quality: outputFormat === 'mp4' ? quality : null,
+      videoDownloadMode,
       audioBitrateKbps: outputFormat === 'mp3' ? audioBitrateKbps : null
     })
 
@@ -135,7 +155,7 @@ export async function createDownloadJobController(req, res, next) {
       }
 
       // Reject unavailable video resolutions or media without verified MP4 streams
-      if (!availableQualities.includes(quality)) {
+      if (videoDownloadMode !== 'editing' && !availableQualities.includes(quality)) {
         return res.status(400).json({
           success: false,
           message:
@@ -145,6 +165,14 @@ export async function createDownloadJobController(req, res, next) {
           availableQualities
         })
       }
+      if (videoDownloadMode === 'editing') {
+        try {
+          selectEditingFormat(analysis.availableFormats, quality)
+        } catch (error) {
+          if (error.code !== 'FORMAT_UNAVAILABLE') throw error
+          return res.status(400).json({ success: false, code: error.code, message: error.message })
+        }
+      }
     }
 
     // Build unique request identity for duplicate synchronization
@@ -152,6 +180,7 @@ export async function createDownloadJobController(req, res, next) {
       sourceUrl: media.source_url,
       outputFormat,
       quality,
+      videoDownloadMode,
       audioBitrateKbps
     })
 
@@ -163,6 +192,7 @@ export async function createDownloadJobController(req, res, next) {
         mediaItemId,
         outputFormat,
         quality,
+        videoDownloadMode,
         audioBitrateKbps
       })
 
@@ -178,6 +208,7 @@ export async function createDownloadJobController(req, res, next) {
         mediaItemId,
         outputFormat,
         quality,
+        videoDownloadMode,
         audioBitrateKbps
       })
 
@@ -237,6 +268,8 @@ export async function createDownloadJobController(req, res, next) {
 export async function checkDownloadDuplicateController(req, res, next) {
   try {
     const { mediaItemId, outputFormat, quality, audioBitrateKbps } = req.body ?? {}
+    const videoMode = readVideoMode(outputFormat, req.body?.videoDownloadMode, res)
+    if ('errorResponse' in videoMode) return videoMode.errorResponse
 
     // 1. Validate mediaItemId
     if (!Number.isInteger(mediaItemId) || mediaItemId <= 0) {
@@ -288,6 +321,7 @@ export async function checkDownloadDuplicateController(req, res, next) {
       mediaItemId,
       outputFormat,
       quality: outputFormat === 'mp4' ? quality : null,
+      videoDownloadMode: videoMode.mode,
       audioBitrateKbps: outputFormat === 'mp3' ? audioBitrateKbps : null
     })
 
@@ -300,6 +334,7 @@ export async function checkDownloadDuplicateController(req, res, next) {
           status: activeDuplicate.status,
           output_format: activeDuplicate.output_format,
           quality: activeDuplicate.quality,
+          ...(outputFormat === 'mp4' ? { video_download_mode: videoMode.mode } : {}),
           audio_bitrate_kbps: activeDuplicate.audio_bitrate_kbps
         }
       })
@@ -351,7 +386,7 @@ export async function getDownloadJobController(req, res, next) {
     // 5. Return the download details
     return res.status(200).json({
       success: true,
-      data: details
+      data: { ...details, job: withEditingProcessing(details.job) }
     })
   } catch (error) {
     next(error)
@@ -734,7 +769,7 @@ export async function listDownloadJobsController(req, res, next) {
     // 3. Return the download history preserving data array shape
     return res.status(200).json({
       success: true,
-      data: jobs,
+      data: jobs.map(withEditingProcessing),
       pagination
     })
   } catch (error) {

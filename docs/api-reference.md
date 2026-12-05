@@ -127,7 +127,7 @@ POST /api/media/analyze
     "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
   }
   ```
-  - `url` (_string_, required): Valid media URL belonging to one of the 5 supported platforms (`youtube`, `facebook`, `instagram`, `tiktok`, `twitter`). Must be $\le 2048$ characters.
+  - `url` (_string_, required): Valid media URL admitted by the backend. Currently enabled provider IDs are `youtube`, `facebook`, `instagram`, `tiktok`, and `twitter`. The URL must be at most 2048 characters.
 - **Success Response (200 OK):**
   ```json
   {
@@ -166,6 +166,10 @@ POST /api/media/analyze
     }
   }
   ```
+  - `data.platform` (_string_) is a stable provider ID of 1 to 50 characters matching `^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$`. The server derives it from the validated URL and registry. String validity alone grants no admission.
+  - Internet Archive (`internetarchive`) and Jamendo (`jamendo`) are registered as disabled candidates. Their URLs remain unsupported in this endpoint.
+  - `availableFormats.editingMp4` lists the resolutions with exact Editing & Playback acquisition plans. An empty list means no plan was found. `provisional` indicates missing source metadata and requires local inspection. All outputs still require verification. `sourceBytes` estimates transfer size when known. Existing `mp4Qualities` remains the Original Quality list.
+  - The current response fields and five existing IDs are preserved. Clients generated from the previous closed enum may need updating before future IDs are emitted.
 - **Error Responses:**
   - `400 Bad Request`: Invalid URL, unsupported scheme (`file://`, `ftp://`), loopback/private destination (`127.0.0.1`, `localhost`), credentials in URL, or nonstandard port.
   - `401 Unauthorized`: Missing or invalid Bearer token.
@@ -202,6 +206,8 @@ POST /api/downloads
   - `outputFormat` (_string_, required): `"mp4"` or `"mp3"`.
   - `quality` (_string_, required if `outputFormat === "mp4"`): Video resolution matching `^\d+p$` (e.g. `"1080p"`, `"720p"`).
   - `audioBitrateKbps` (_integer_, required if `outputFormat === "mp3"`): Allowed bitrates: `128`, `192`, or `320`.
+  - `videoDownloadMode` (_string_, optional for MP4) accepts `editing` for verified H.264/AAC output or `original` to preserve the selected source encoding where practical. Omission retains Original Quality for existing callers. MP3 ignores this field.
+  - `POST /api/downloads/check-duplicate` accepts the same mode field. MP4 duplicates are compared within the mode. An older MP4 job with no recorded mode is treated as Original Quality. Response job data may expose the stored mode as `video_download_mode`.
 - **Success Response — New Job Created (201 Created):**
   ```json
   {

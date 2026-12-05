@@ -1,12 +1,16 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { detectPlatform } from '../providers/providerManager.js'
+import { addEditingAvailability } from './videoCompatibility/compatibleFormatSelector.js'
+import { normalizeEditingSources } from './videoCompatibility/editingSourceFormats.js'
 import { resolveYtDlpPath, resolveJavaScriptRuntimeOption } from './executablePathService.js'
+import { getAnalysisToolchainIdentity, inspectEngineDiagnostics } from './mediaEngineCompatibility.js'
 
 const execFileAsync = promisify(execFile)
 
 // Configuration constants for in-memory analysis cache
 const CACHE_TTL_MS = 10 * 60 * 1000 // 10 minutes TTL
+const PARTIAL_CACHE_TTL_MS = 20 * 1000
 const MAX_CACHE_ENTRIES = 100
 
 // In-memory cache for parsed metadata: cleanUrl -> { data, timestamp }
@@ -24,7 +28,7 @@ const rateLimitCooldowns = new Map()
 function pruneMetadataCache() {
   const now = Date.now()
   for (const [key, entry] of metadataCache.entries()) {
-    if (now - entry.timestamp > CACHE_TTL_MS) {
+    if (now >= entry.expiresAt) {
       metadataCache.delete(key)
     }
   }
@@ -226,9 +230,9 @@ export function resetAnalyzerForTesting() {
   testAnalyzer = null
 }
 
-export async function analyzeMedia(sourceUrl) {
+export async function analyzeMedia(sourceUrl, { toolchain, refreshPartial = false } = {}) {
   if (testAnalyzer) {
-    return await testAnalyzer(sourceUrl)
+    return await testAnalyzer(sourceUrl, { toolchain, refreshPartial })
   }
   const platform = detectPlatform(sourceUrl)
 
@@ -240,16 +244,20 @@ export async function analyzeMedia(sourceUrl) {
   }
 
   const cleanUrl = sourceUrl.trim()
+  const ytDlpExecutable = toolchain?.executablePath ?? await resolveYtDlpPath()
+  const jsRuntimeOption = toolchain?.jsRuntimeOption ?? await resolveJavaScriptRuntimeOption()
+  const identity = await getAnalysisToolchainIdentity(ytDlpExecutable, jsRuntimeOption)
+  const cacheKey = JSON.stringify([identity, ytDlpExecutable, jsRuntimeOption, cleanUrl])
 
   // 1. Check in-memory metadata cache (10m TTL)
-  const cached = metadataCache.get(cleanUrl)
-  if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
+  const cached = metadataCache.get(cacheKey)
+  if (cached && Date.now() < cached.expiresAt && !(refreshPartial && cached.partial)) {
     return cached.data
   }
 
   // 2. Deduplicate simultaneous in-flight requests for the same URL
-  if (pendingAnalysisPromises.has(cleanUrl)) {
-    return await pendingAnalysisPromises.get(cleanUrl)
+  if (pendingAnalysisPromises.has(cacheKey)) {
+    return await pendingAnalysisPromises.get(cacheKey)
   }
 
   // 3. Guard against active rate-limit cooldown
@@ -275,10 +283,8 @@ export async function analyzeMedia(sourceUrl) {
   const analysisPromise = (async () => {
     try {
       // Step 04.43 - Resolve executable and runtime for packaged/dev environment
-      const ytDlpExecutable = await resolveYtDlpPath()
-      const jsRuntimeOption = await resolveJavaScriptRuntimeOption()
-
       let stdout = null
+      let stderr = null
       let lastExecError = null
 
       // Attempt extraction with a 1-shot retry for temporary network errors
@@ -301,6 +307,7 @@ export async function analyzeMedia(sourceUrl) {
             }
           )
           stdout = res.stdout
+          stderr = res.stderr
           break
         } catch (execErr) {
           lastExecError = execErr
@@ -314,11 +321,16 @@ export async function analyzeMedia(sourceUrl) {
       }
 
       if (!stdout) {
-        const classified = classifyAnalysisError(lastExecError, platform)
-        console.warn(
-          `[analyzer] Extraction failed for platform ${platform} (${classified.code}):`,
-          redactSensitiveText(lastExecError?.stderr || lastExecError?.message || '')
-        )
+        let classified = classifyAnalysisError(lastExecError, platform)
+        const warnings = inspectEngineDiagnostics(lastExecError?.stderr, platform)
+        if (warnings.solverFailed && warnings.formatUnavailable &&
+            ['ANALYSIS_FAILED', 'MEDIA_UNAVAILABLE'].includes(classified.code)) {
+          classified = {
+            code: 'MEDIA_ENGINE_PARTIAL_FORMATS',
+            userMessage: 'The media engine could not obtain usable formats after a provider JavaScript error.'
+          }
+        }
+        console.warn('[analyzer] Extraction failed', { platform, code: classified.code })
         if (classified.code === 'YOUTUBE_RATE_LIMITED' || classified.code === 'RATE_LIMITED') {
           rateLimitCooldowns.set(platform, Date.now() + 60_000)
         }
@@ -341,22 +353,32 @@ export async function analyzeMedia(sourceUrl) {
       }
 
       const parsed = parseMediaMetadata(metadata, platform, cleanUrl)
+      const warnings = inspectEngineDiagnostics(stderr, platform)
+      const partial = warnings.solverFailed || warnings.formatsMayBeMissing
+      if (partial) {
+        parsed.extractionStatus = {
+          partial: true,
+          code: warnings.solverFailed ? 'PROVIDER_JAVASCRIPT_FAILED' : 'PARTIAL_FORMATS'
+        }
+        for (const choice of parsed.availableFormats.editingMp4) choice.status = 'provisional'
+        console.warn('[analyzer] Partial extraction', { platform, code: parsed.extractionStatus.code })
+      }
 
-      // Prune and store in memory cache upon successful analysis
-      pruneMetadataCache()
-      metadataCache.set(cleanUrl, {
-        data: parsed,
-        timestamp: Date.now()
-      })
+      if (identity) {
+        pruneMetadataCache()
+        metadataCache.set(cacheKey, {
+          data: parsed, partial, expiresAt: Date.now() + (partial ? PARTIAL_CACHE_TTL_MS : CACHE_TTL_MS)
+        })
+      }
 
       return parsed
     } finally {
       // Always remove from in-flight pending promises
-      pendingAnalysisPromises.delete(cleanUrl)
+      pendingAnalysisPromises.delete(cacheKey)
     }
   })()
 
-  pendingAnalysisPromises.set(cleanUrl, analysisPromise)
+  pendingAnalysisPromises.set(cacheKey, analysisPromise)
   return await analysisPromise
 }
 
@@ -824,6 +846,11 @@ export function parseMediaMetadata(metadata, platform, sourceUrl) {
     (format) => format && typeof format === 'object' && !Array.isArray(format)
   )
 
+  const formatIdCounts = new Map()
+  for (const { format_id: id } of validFormats) {
+    if (typeof id === 'string') formatIdCounts.set(id, (formatIdCounts.get(id) ?? 0) + 1)
+  }
+
   // Audio-only source formats (separate audio tracks)
   const audioFormats = validFormats
     .filter((format) => isAudioOnlyFormat(format))
@@ -843,8 +870,10 @@ export function parseMediaMetadata(metadata, platform, sourceUrl) {
 
       return {
         formatId: format.format_id ?? null,
+        ...(formatIdCounts.get(format.format_id) > 1 ? { formatIdAmbiguous: true } : {}),
         extension: format.ext ?? null,
         audioCodec,
+        ...(audioCodec === 'aac' && format.acodec !== 'aac' ? { audioCodecInferred: true } : {}),
         fileSize,
         isApproximate,
         audioBitrateKbps:
@@ -920,11 +949,13 @@ export function parseMediaMetadata(metadata, platform, sourceUrl) {
 
       return {
         formatId: format.format_id ?? null,
+        ...(formatIdCounts.get(format.format_id) > 1 ? { formatIdAmbiguous: true } : {}),
         quality: `${height}p`,
         height,
         width,
         extension: format.ext ?? null,
         videoCodec: format.vcodec ?? null,
+        ...(typeof format.dynamic_range === 'string' ? { videoDynamicRange: format.dynamic_range } : {}),
         audioCodec: format.acodec ?? null,
         audioIncluded,
         fileSize,
@@ -946,6 +977,26 @@ export function parseMediaMetadata(metadata, platform, sourceUrl) {
     mp4Formats,
     audioFormats
   }
+  const readSizeDuration = (value) => {
+    const numeric = typeof value === 'number' || (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value.trim()))
+    const seconds = numeric ? Number(value) : extractValidPositiveDuration(value)
+    return Number.isFinite(seconds) && seconds > 0 && seconds <= Number.MAX_SAFE_INTEGER ? seconds : null
+  }
+  const mediaDuration = readSizeDuration(metadata.durationSeconds) ??
+    readSizeDuration(metadata.duration) ?? readSizeDuration(metadata.duration_string)
+  addEditingAvailability(availableFormats, normalizeEditingSources(validFormats, formatIdCounts, (format, role) => {
+    const url = format.url
+    const urlMetadata = typeof url === 'string' && url.length <= 8192 &&
+      /^https:\/\/(?:[a-z\d-]+\.)*(?:fbcdn\.net|cdninstagram\.com)\//i.test(url)
+      ? extractUrlMetadata(url) : null
+    return {
+      duration: readSizeDuration(format.duration) ?? readSizeDuration(format.duration_string) ??
+        readSizeDuration(urlMetadata?.durationSeconds) ?? mediaDuration,
+      // A URL hint can describe one track. For combined media require no component-only
+      // bitrate evidence and use the Meta resource's own encoded bitrate.
+      urlBitrate: role !== 'combined' || (!format.vbr && !format.abr) ? urlMetadata?.bitrateKbps : null
+    }
+  }))
 
   return {
     id: metadata.id.trim(),

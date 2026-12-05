@@ -2,10 +2,12 @@ import { getDatabase } from '../config/database.js'
 import { markDownloadJobFailed } from './downloadService.js'
 import { enqueueDownloadJob } from './downloadQueueService.js'
 import { findActiveDuplicateDownload } from './downloadDuplicateService.js'
-import { validateMediaUrl } from './mediaUrlSecurityService.js'
+import { validateMediaUrl, validateMediaUrlSyntax } from './mediaUrlSecurityService.js'
 import { resolveValidatedDownloadPath } from './downloadPathService.js'
 import { cleanupJobTemporaryFiles } from './downloadCleanupService.js'
 import { withJobOperationLock } from './downloadJobOperationLock.js'
+import { canResumeEditingLocally } from './videoCompatibility/editingMedia.js'
+import { isEditingJob } from './videoCompatibility/videoDownloadMode.js'
 
 // Track currently processing retry requests to prevent concurrent double-click requests
 const retryRequestsInProgress = new Set()
@@ -86,9 +88,15 @@ export async function retryDownloadJob(originalJobId, options = {}) {
         }
       }
 
-      // Step 04.40 - Revalidate stored media source URL before retrying
+      const editingPath = isEditingJob(originalJob)
+        ? await resolveValidatedDownloadPath(getDatabase().models.AppSetting)
+        : null
+      const localEditingWork = await canResumeEditingLocally(originalJob, editingPath)
+
+      // A retained local source needs no DNS or network validation to run local FFmpeg.
       try {
-        await validateMediaUrl(media.source_url)
+        if (localEditingWork) validateMediaUrlSyntax(media.source_url)
+        else await validateMediaUrl(media.source_url)
       } catch (urlError) {
         return {
           outcome: 'unsafe_url',
@@ -102,6 +110,7 @@ export async function retryDownloadJob(originalJobId, options = {}) {
         mediaItemId: originalJob.media_id,
         outputFormat: originalJob.output_format,
         quality: originalJob.quality,
+        videoDownloadMode: originalJob.video_download_mode ?? undefined,
         audioBitrateKbps: originalJob.audio_bitrate_kbps
       })
 
@@ -114,7 +123,7 @@ export async function retryDownloadJob(originalJobId, options = {}) {
       }
 
       // Clean old partial fragments so retry restarts from 0% with clean workspace
-      const cleanPath = await resolveValidatedDownloadPath(getDatabase().models.AppSetting)
+      const cleanPath = editingPath || await resolveValidatedDownloadPath(getDatabase().models.AppSetting)
       if (!cleanPath) {
         return {
           outcome: 'cleanup_failed',
@@ -123,8 +132,8 @@ export async function retryDownloadJob(originalJobId, options = {}) {
       }
 
       try {
-        const cleanupResult = await cleanupJobTemporaryFiles(originalJob.id, cleanPath)
-        if (cleanupResult?.success !== true) {
+        const cleanupResult = localEditingWork ? null : await cleanupJobTemporaryFiles(originalJob.id, cleanPath)
+        if (!localEditingWork && cleanupResult?.success !== true) {
           return {
             outcome: 'cleanup_failed',
             message: cleanupResult?.error || 'Temporary file cleanup failed'
@@ -141,8 +150,8 @@ export async function retryDownloadJob(originalJobId, options = {}) {
       const [updatedCount] = await DownloadJob.update(
         {
           status: 'queued',
-          progress: 0,
-          downloaded_bytes: 0,
+          progress: localEditingWork ? 99 : 0,
+          downloaded_bytes: localEditingWork ? originalJob.downloaded_bytes : 0,
           error_message: null
         },
         {

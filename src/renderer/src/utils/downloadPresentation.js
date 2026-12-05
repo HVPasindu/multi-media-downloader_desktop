@@ -3,6 +3,16 @@ import { getFriendlyErrorInfo } from './errorPresentation.js'
 
 export { formatBytes } from './mediaMetadata.js'
 
+const EDITING_STAGES = new Map([
+  ['merging', 'Merging streams'],
+  ['preparing', 'Preparing video'],
+  ['remuxing', 'Preparing video for editing'],
+  ['converting_video', 'Converting video'],
+  ['converting_audio', 'Converting audio'],
+  ['verifying', 'Verifying output'],
+  ['saving', 'Saving file']
+])
+
 /**
  * Formats download speed into readable string (e.g. "12.5 MB/s", "450 KB/s").
  *
@@ -258,8 +268,22 @@ export function normalizeDownloadJob(job, speedTracker = null) {
   let speedText = null
   let etaText = null
   let etaDisplay = null
+  const stageLabel = isDownloading && job.video_download_mode === 'editing'
+    ? EDITING_STAGES.get(job.processing?.stage) : null
+  const percent = job.processing?.percent
+  const processing = stageLabel ? {
+    label: stageLabel,
+    percent: Number.isInteger(percent) && percent >= 0 && percent <= 99 ? percent : null,
+    transfer: downloadedBytes > 0 ? `Download finished — ${downloadedBytesFormatted}` : 'Download finished'
+  } : null
+  const isPreparingEditing = isDownloading && job.video_download_mode === 'editing' && progress >= 99
 
-  if (isDownloading) {
+  if (processing) {
+    speedTracker?.delete(job.id)
+  } else if (isPreparingEditing) {
+    etaText = 'Preparing video for editing and playback...'
+    etaDisplay = etaText
+  } else if (isDownloading) {
     if (speedTracker && typeof speedTracker.get === 'function') {
       const prevSample = speedTracker.get(job.id)
       const speedResult = calculateDownloadSpeed(downloadedBytes, prevSample)
@@ -320,8 +344,10 @@ export function normalizeDownloadJob(job, speedTracker = null) {
     if (etaText && !['Finalizing...', 'Calculating...', 'ETA unavailable'].includes(etaText)) {
       details.push(etaText)
     }
-    statusText = details.length > 0 ? `Downloading (${details.join(' • ')})` : 'Downloading'
-    displayStatus = 'downloading'
+    statusText = processing ? processing.label : isPreparingEditing
+      ? etaText
+      : details.length > 0 ? `Downloading (${details.join(' • ')})` : 'Downloading'
+    displayStatus = processing ? 'finalizing' : 'downloading'
   } else if (isPaused) {
     statusText = `Paused (${progress}%)`
     displayStatus = 'paused'
@@ -370,6 +396,7 @@ export function normalizeDownloadJob(job, speedTracker = null) {
     downloadedBytesFormatted: isCancelled ? '0 B' : downloadedBytesFormatted,
     progress: isCancelled ? 0 : progress,
     progressText: isCancelled ? '0 B' : progressText,
+    processing,
     speedText: isCancelled ? null : speedText,
     etaText: isCancelled ? null : etaText,
     etaDisplay: isCancelled ? null : etaDisplay,

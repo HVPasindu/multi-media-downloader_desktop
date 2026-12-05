@@ -8,6 +8,7 @@ import {
 } from './downloadCleanupService.js'
 import { enqueueDownloadJob, getQueueStatus } from './downloadQueueService.js'
 import { checkNetworkConnectivity } from './networkRecoveryService.js'
+import { canResumeEditingLocally } from './videoCompatibility/editingMedia.js'
 
 // In-memory set to guarantee strict idempotency within the session
 const sessionRecoveredJobIds = new Set()
@@ -89,6 +90,25 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
     }
 
     sessionRecoveredJobIds.add(job.id)
+
+    // Retain complete local editing sources without recalculating transferred bytes.
+    // Execution probes the source before using it.
+    let localEditingWork
+    try {
+      localEditingWork = await canResumeEditingLocally(job, downloadPath)
+    } catch (error) {
+      await job.update({
+        status: 'failed',
+        error_message: 'Editing source could not be safely recovered.'
+      })
+      continue
+    }
+    if (localEditingWork) {
+      await job.update({ status: 'queued', progress: 99, error_message: null })
+      recoveredDownloadsCount++
+      recoveredJobIds.push(job.id)
+      continue
+    }
 
     // Handle offline startup
     if (!isOnline) {
@@ -267,7 +287,7 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
   }
 
   // 3. Submit recovered jobs to download queue in global FIFO order
-  if (isOnline && autoEnqueue && recoveredJobIds.length > 0) {
+  if (autoEnqueue && recoveredJobIds.length > 0) {
     for (const jobId of recoveredJobIds) {
       try {
         enqueue(jobId)

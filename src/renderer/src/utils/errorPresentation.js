@@ -92,6 +92,48 @@ export const ERROR_PRESENTATION_MAP = Object.freeze({
     defaultMessage: 'The requested media format or quality is not available.',
     isRetryable: false
   },
+  JAVASCRIPT_RUNTIME_NOT_FOUND: {
+    code: 'JAVASCRIPT_RUNTIME_NOT_FOUND',
+    title: 'Node.js Runtime Unavailable',
+    guidance: 'Verify the bundled application binaries',
+    defaultMessage: 'The bundled Node.js runtime is missing or invalid.',
+    isRetryable: false
+  },
+  EDITING_PLAN_INVALID: {
+    code: 'EDITING_PLAN_INVALID',
+    title: 'Editing Source Plan Unavailable',
+    guidance: 'Analyze the link again and retry',
+    defaultMessage: 'The application could not prepare an exact source for Editing & Playback.',
+    isRetryable: true
+  },
+  MEDIA_ENGINE_PARTIAL_FORMATS: {
+    code: 'MEDIA_ENGINE_PARTIAL_FORMATS',
+    title: 'Media Engine Compatibility Issue',
+    guidance: 'Retry after the provider JavaScript compatibility issue is addressed',
+    defaultMessage: 'A provider JavaScript error left the selected source unavailable.',
+    isRetryable: false
+  },
+  EDITING_SOURCE_UNAVAILABLE: {
+    code: 'EDITING_SOURCE_UNAVAILABLE',
+    title: 'Provider Source Unavailable',
+    guidance: 'Analyze the link again and retry',
+    defaultMessage: 'The provider did not return the selected source.',
+    isRetryable: true
+  },
+  EDITING_PROFILE_UNAVAILABLE: {
+    code: 'EDITING_PROFILE_UNAVAILABLE',
+    title: 'Editing Profile Unavailable',
+    guidance: 'Try Original Quality',
+    defaultMessage: 'The file could not meet the Editing & Playback profile.',
+    isRetryable: false
+  },
+  EDITING_PUBLICATION_FAILED: {
+    code: 'EDITING_PUBLICATION_FAILED',
+    title: 'Could Not Save Verified Video',
+    guidance: 'Verify the download folder is writable and supports hard links',
+    defaultMessage: 'The verified video could not be published safely.',
+    isRetryable: true
+  },
   DISK_FULL: {
     code: 'DISK_FULL',
     title: 'Storage Full',

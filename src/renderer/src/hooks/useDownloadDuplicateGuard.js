@@ -35,6 +35,13 @@ export class DuplicateGuardCoordinator {
     this.requestGeneration++
   }
 
+  invalidateSelection() {
+    this.requestGeneration++
+    this.lastSelectionKey = null
+    this._updateState({ isDuplicate: false, duplicateJob: null })
+    this._updateChecking(false)
+  }
+
   resolveQuality(format, quality, mp4Qualities, highestQuality) {
     if (format !== 'mp4') return null
     if (quality === 'best' || !mp4Qualities.includes(quality)) {
@@ -51,6 +58,7 @@ export class DuplicateGuardCoordinator {
       mediaItemId,
       selectedFormat,
       selectedVideoQuality,
+      videoDownloadMode,
       selectedAudioBitrate,
       mp4Qualities = [],
       highestAvailableQuality = null
@@ -95,7 +103,10 @@ export class DuplicateGuardCoordinator {
     }
 
     // 2. Selection key diffing: check if selection changed
-    const selectionKey = `${mediaItemId}:${selectedFormat}:${selectedFormat === 'mp4' ? resolvedQuality : resolvedBitrate}`
+    const variant = selectedFormat === 'mp4'
+      ? `${resolvedQuality}:${videoDownloadMode ?? 'original'}`
+      : resolvedBitrate
+    const selectionKey = `${mediaItemId}:${selectedFormat}:${variant}`
     const isNewSelection = this.lastSelectionKey !== selectionKey
     this.lastSelectionKey = selectionKey
 
@@ -117,6 +128,7 @@ export class DuplicateGuardCoordinator {
         mediaItemId,
         outputFormat: selectedFormat,
         ...(selectedFormat === 'mp4' ? { quality: resolvedQuality } : {}),
+        ...(selectedFormat === 'mp4' && videoDownloadMode ? { videoDownloadMode } : {}),
         ...(selectedFormat === 'mp3' ? { audioBitrateKbps: resolvedBitrate } : {})
       }
 
@@ -209,6 +221,7 @@ export function useDownloadDuplicateGuard({
   mediaItemId,
   selectedFormat,
   selectedVideoQuality,
+  videoDownloadMode,
   selectedAudioBitrate,
   mp4Qualities = [],
   highestAvailableQuality = null,
@@ -243,6 +256,7 @@ export function useDownloadDuplicateGuard({
     mediaItemId,
     selectedFormat,
     selectedVideoQuality,
+    videoDownloadMode,
     selectedAudioBitrate,
     mp4Qualities,
     highestAvailableQuality,
@@ -260,6 +274,7 @@ export function useDownloadDuplicateGuard({
       mediaItemId,
       selectedFormat,
       selectedVideoQuality,
+      videoDownloadMode,
       selectedAudioBitrate,
       mp4Qualities,
       highestAvailableQuality
@@ -320,6 +335,7 @@ export function useDownloadDuplicateGuard({
     isCheckingDuplicate,
     isDuplicate,
     duplicateJob,
-    refreshDuplicateStatus: executeCheck
+    refreshDuplicateStatus: executeCheck,
+    invalidateSelection: () => coordinator.invalidateSelection()
   }
 }
