@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { copyFile, mkdtemp, readdir, stat } from 'node:fs/promises'
 import { registerHooks } from 'node:module'
@@ -42,6 +43,16 @@ const runtime = {
         if (args[1] === tools['yt-dlp']) {
           const parent = args[args.indexOf('-P') + 1]
           const jobMarker = args[args.indexOf('-o') + 1].match(/\[job-\d+\]/)[0]
+          if (runtime.diskFull) {
+            child.emit('error', Object.assign(Error('Synthetic disk full'), { code: 'ENOSPC' }))
+            return
+          }
+          if (runtime.rangeFailures > 0) {
+            runtime.rangeFailures--
+            child.stderr.write('ERROR: HTTP Error 416: Requested Range Not Satisfiable\n')
+            child.emit('close', 1, null)
+            return
+          }
           if (runtime.rejectAcquisition) {
             if (runtime.solverWarning) child.stderr.write(runtime.solverWarning)
             child.stderr.write('ERROR: Requested format is not available\n')
@@ -224,6 +235,28 @@ async function invoke(handler, body, request = {}) {
   return handler({ body, ...request }, res, (error) => { throw error })
 }
 
+test('B-ARCH-001 and B-FRAG-001 production builder matches six pre-change captures', () => {
+  const fixtures = [
+    [{ outputFormat: 'mp4', mp4FormatSelector: '137+140', videoDownloadMode: 'original' },
+      'd20a8b15492655145895d23c298f1c6d65b6e19f1fee1c9532dac2d2225859d1'],
+    [{ outputFormat: 'mp4', mp4FormatSelector: 'b[format_id=22]', videoDownloadMode: 'editing' },
+      'd09a813618d93ba731a9cec66cb964a18f62b1fa53c8f11b41a9c87cf295293d'],
+    [{ outputFormat: 'mp4', mp4FormatSelector: '137+140', videoDownloadMode: 'editing' },
+      '35500c5177ccd8295aecb781bc7cbc7a43158fb6dbe0eaed4ef5424c672512e9'],
+    [{ outputFormat: 'mp3', audioBitrateKbps: 128 }, '0d679bbc7aaadb81756b9321f19a225eb11bcb29704cef692cbd1f934ae1026e'],
+    [{ outputFormat: 'mp3', audioBitrateKbps: 192 }, '8d9abf6c135374a3345198c912909c6b0da6809a0ed8d17c7805e773ff7dbaf1'],
+    [{ outputFormat: 'mp3', audioBitrateKbps: 320 }, '5b2e79ba343a1813b0f8ef52a68b67ade6e650fd6d88c81e0bd70a4f6f308df6']
+  ]
+  for (const [options, expected] of fixtures) {
+    const args = service.buildYtDlpArgs({
+      sourceUrl: 'https://example.invalid/fixture', downloadPath: 'fixture-output', tempPath: 'fixture-work',
+      jsRuntimeOption: 'node:fixture-node', ffmpegLocation: 'fixture-tools', jobId: 7, quality: '720p',
+      transfer: { fragmentCandidate: true, concurrency: 4 }, ...options
+    })
+    assert.equal(createHash('sha256').update(JSON.stringify(args)).digest('hex'), expected)
+  }
+})
+
 test('R1-020–031,036 actual controller, production preparation, and process-mocked dispatch', async (t) => {
   // Guard URL security's real DNS boundary. Only the offline fixture host can be requested.
   const { default: dns } = await import('node:dns')
@@ -282,6 +315,7 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
 
   const job = await service.prepareDownloadJobExecution(id)
   assert.equal(job.args[job.args.indexOf('-f') + 1], 'bv[format_id=397]+ba[format_id=140]')
+  assert.deepEqual(job.transfer.streams.map(({ id, role }) => [id, role]), [['397', 'video'], ['140', 'audio']])
   assert.equal(job.args[job.args.indexOf('--js-runtimes') + 1], 'node:' + tools.node)
   assert.equal(job.args.at(-1), sourceUrl)
   assert.notEqual(job.tempPath, workspace)
@@ -393,6 +427,10 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
         const selector = result.args[result.args.indexOf('-f') + 1]
         assert.equal(result.args.at(-1), url)
         assert.equal(selector, mode === 'editing' ? 'b[format_id=' + id + ']' : mode === 'original' ? id : 'ba')
+        assert.equal(result.args.includes('--concurrent-fragments'), false)
+        assert.equal(result.transfer.streams[0].id, mode === 'mp3' ? null : id)
+        assert.equal(result.transfer.delivery, mode === 'mp3' ? 'unknown' :
+          evidence.protocol === 'm3u8_native' ? 'native-hls' : 'unknown')
         if (mode === 'editing') {
           assert.deepEqual([result.editingPlan.width, result.editingPlan.height], [width, height])
           assert.deepEqual([result.editingPlan.sourceBytes, result.editingPlan.sourceBytesIsEstimate], [bytes, estimated])
@@ -405,5 +443,75 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
         }
       }
     }
+  })
+
+  await t.test('B-RETRY production range fallback runs once after releasing the previous attempt', async () => {
+    expectedHostname = 'youtube.com'
+    runtime.fixtureWidth = 640
+    runtime.fixtureHeight = 360
+    const dispatch = () => runtime.calls.filter((call) => call[1] === tools['yt-dlp'])
+    const makeJob = () => service.createDownloadJob(body)
+    let preparations = 0
+    let changeIdentity = false
+    analyzer.setAnalyzerForTesting(async () => parsed([
+      picture({ format_id: changeIdentity && preparations++ > 0 ? '399' : '397' }), sound()
+    ]))
+
+    runtime.rangeFailures = 1
+    const firstCount = dispatch().length
+    const first = await makeJob()
+    const result = await service.executeDownloadJob(first.id)
+    assert.equal(result.job.status, 'completed')
+    assert.equal(result.job.video_download_mode, 'editing')
+    const [previousArgs, retryArgs] = dispatch().slice(firstCount)
+    assert.deepEqual(retryArgs, previousArgs)
+    assert.equal(dispatch().length - firstCount, 2)
+    assert.equal(service.getActiveDownloadProcess(first.id), null)
+
+    runtime.rangeFailures = 3
+    const secondCount = dispatch().length
+    const second = await makeJob()
+    await assert.rejects(() => service.executeDownloadJob(second.id), { code: 'YT_DLP_FAILED' })
+    assert.equal(dispatch().length - secondCount, 2)
+    assert.equal((await DownloadJob.findByPk(second.id)).status, 'failed')
+    assert.equal(service.getActiveDownloadProcess(second.id), null)
+
+    changeIdentity = true
+    runtime.rangeFailures = 1
+    const thirdCount = dispatch().length
+    const third = await makeJob()
+    await assert.rejects(() => service.executeDownloadJob(third.id), { code: 'FORMAT_UNAVAILABLE' })
+    assert.equal(dispatch().length - thirdCount, 1)
+    assert.equal((await DownloadJob.findByPk(third.id)).status, 'failed')
+
+    analyzer.setAnalyzerForTesting(async () => {
+      throw Object.assign(Error('HTTP 429; timed out reading secondary metadata'), { code: 'YOUTUBE_RATE_LIMITED' })
+    })
+    const limited = await makeJob()
+    const limitedCount = dispatch().length
+    await assert.rejects(() => service.executeDownloadJob(limited.id), { code: 'YOUTUBE_RATE_LIMITED' })
+    assert.equal(dispatch().length, limitedCount)
+    assert.equal((await DownloadJob.findByPk(limited.id)).status, 'failed')
+    assert.equal(service.getActiveDownloadProcess(limited.id), null)
+
+    analyzer.setAnalyzerForTesting(async () => parsed([picture(), sound()]))
+    runtime.diskFull = true
+    const diskFull = await makeJob()
+    await assert.rejects(() => service.executeDownloadJob(diskFull.id), { code: 'DISK_FULL' })
+    assert.equal((await DownloadJob.findByPk(diskFull.id)).status, 'failed')
+    assert.equal(await DownloadFile.count({ where: { download_job_id: diskFull.id } }), 0)
+    runtime.diskFull = false
+
+    runtime.rangeFailures = 1
+    const stopped = await makeJob()
+    const stoppedCount = dispatch().length
+    cleanup.setCleanupHandlerForTesting(() => {
+      service.getActiveDownloadProcess(stopped.id).shutdownRequested = true
+      return { success: true }
+    })
+    assert.equal(await service.executeDownloadJob(stopped.id), null)
+    assert.equal(dispatch().length - stoppedCount, 1)
+    assert.equal((await DownloadJob.findByPk(stopped.id)).status, 'queued')
+    assert.equal(service.getActiveDownloadProcess(stopped.id), null)
   })
 })

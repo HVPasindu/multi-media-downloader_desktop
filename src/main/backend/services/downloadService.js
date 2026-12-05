@@ -49,6 +49,7 @@ import {
 import { isEditingJob, normalizeVideoDownloadMode } from './videoCompatibility/videoDownloadMode.js'
 import { isExactEditingSelector, selectEditingFormat } from './videoCompatibility/compatibleFormatSelector.js'
 import { inspectEngineDiagnostics } from './mediaEngineCompatibility.js'
+import { describeTransfer } from '../coreModules/downloadOptimization/transferPolicy.js'
 import {
   convertEditingSource,
   isVerifiedEditingPublication,
@@ -148,13 +149,13 @@ export class DownloadPausedError extends Error {
 // Step 09.F - Detect yt-dlp resume/range incompatibility (HTTP 416 / Requested Range Not Satisfiable)
 export function isResumeIncompatibilityError(error) {
   if (!error) return false
+  if (error.code && error.code !== DOWNLOAD_ERROR_CODES.YT_DLP_FAILED) return false
   if (error.details?.resumeIncompatible === true) return true
   const raw = String(error?.cause?.stderr || error?.message || error?.stderr || '').toLowerCase()
 
   return (
-    raw.includes('416') ||
-    raw.includes('range not satisfiable') ||
-    raw.includes('requested range not satisfiable')
+    /\bhttp(?:\s+error|\s+status(?:\s+code)?)?[:\s]+416\b/.test(raw) ||
+    raw.includes('range not satisfiable')
   )
 }
 
@@ -1338,6 +1339,8 @@ export async function prepareDownloadJobExecution(jobId) {
   let mp4FormatSelector = null
   let estimatedRequiredBytes = null
   let editingPlan = null
+  // The MP3 selector is resolved by yt-dlp. Do not extract a second time to guess its protocol.
+  let transfer = job.output_format === 'mp3' ? describeTransfer({ outputFormat: 'mp3' }) : null
 
   if (job.output_format === 'mp4' && !editingSource && !(mode === 'editing' && existingValidFile)) {
     const analysis = await analyzeMedia(media.source_url, { toolchain, refreshPartial: mode === 'editing' })
@@ -1347,6 +1350,11 @@ export async function prepareDownloadJobExecution(jobId) {
       ? selectEditingFormat(availableFormats, job.quality, { partialExtraction: analysis.extractionStatus?.partial })
       : resolveMp4FormatSelector(availableFormats, job.quality)
     if (mode === 'editing') editingPlan = resolved
+    transfer = editingPlan?.transfer ?? describeTransfer({
+      video: resolved.videoFormat,
+      audio: resolved.audioFormat,
+      partial: analysis.extractionStatus?.partial
+    })
     mp4FormatSelector = resolved.selector
     estimatedRequiredBytes = resolved.estimatedRequiredBytes
   } else if (job.output_format === 'mp3') {
@@ -1406,7 +1414,8 @@ export async function prepareDownloadJobExecution(jobId) {
     downloadExecutable: toolchain.executablePath,
     platform: admission?.platform,
     existingValidFile,
-    editingPlan
+    editingPlan,
+    transfer
   }
 }
 
@@ -1771,7 +1780,16 @@ export async function saveDownloadedFile(
   return downloadFile
 }
 
+const RETRY_RANGE = Symbol('retryRange')
+
 export async function executeDownloadJob(jobId, options = {}) {
+  const result = await executeDownloadJobAttempt(jobId, { isResumeRetry: options?.isResumeRetry })
+  if (!result?.[RETRY_RANGE]) return result
+  // The first attempt's finally has now released ownership. Keep the existing queue slot.
+  return executeDownloadJobAttempt(jobId, { isResumeRetry: true, previousAcquisition: result[RETRY_RANGE] })
+}
+
+async function executeDownloadJobAttempt(jobId, options) {
   // If an active process entry already exists for this job ID, check if it is shutting down / winding down
   const existingEntry = activeDownloadProcesses.get(jobId)
   if (existingEntry) {
@@ -2082,15 +2100,7 @@ export async function executeDownloadJob(jobId, options = {}) {
         throw new DownloadPausedError('Download was paused during preparation')
       }
 
-      const isTransient =
-        isTransientNetworkError(error) ||
-        error?.code === 'NETWORK_ERROR' ||
-        error?.code === 'DNS_LOOKUP_FAILED' ||
-        /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH)\b|network is unreachable|timed out|Temporary failure in name resolution|getaddrinfo\s+(?:ENOTFOUND|failed)|unable to connect/i.test(
-          String(error?.message || '') + ' ' + String(error?.stderr || '')
-        )
-
-      if (isTransient) {
+      if (isTransientNetworkError(error, { step: 'preparation' })) {
         if (startupEntry?.cancelRequested) {
           throw new DownloadCancelledError(
             'Download was cancelled before retrying transient failure'
@@ -2309,6 +2319,13 @@ export async function executeDownloadJob(jobId, options = {}) {
     }
 
     // Both MP3 and MP4 use structured download information
+    const previous = options.previousAcquisition
+    if (previous && !execution.editingSource &&
+        (previous.executable !== execution.downloadExecutable || previous.args.length !== execution.args.length ||
+         previous.args.some((arg, index) => arg !== execution.args[index]))) {
+      throw new DownloadError(DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE,
+        'The available source changed before the fresh download could start.')
+    }
     const streamTracker = createMultiStreamProgressTracker()
 
     // 6. Execute yt-dlp with MP3 and MP4 callbacks
@@ -2848,9 +2865,13 @@ export async function executeDownloadJob(jobId, options = {}) {
 
     // Step 09.F - Handle sources that do not support resume (HTTP 416 / Range Not Satisfiable)
     let activeError = error
+    const rangeProcess = activeDownloadProcesses.get(jobId)
 
     if (
       isResumeIncompatibilityError(error) &&
+      execution?.args &&
+      rangeProcess?.executionToken === executionToken &&
+      !rangeProcess.shutdownRequested &&
       !options?.isResumeRetry &&
       !startupEntry?.cancelRequested &&
       !startupEntry?.pauseRequested
@@ -2925,7 +2946,8 @@ export async function executeDownloadJob(jobId, options = {}) {
           !startupEntry?.cancelRequested &&
           !startupEntry?.pauseRequested
         ) {
-          return await executeDownloadJob(jobId, { isResumeRetry: true })
+          if (rangeProcess.shutdownRequested) return null
+          return { [RETRY_RANGE]: { args: execution.args, executable: execution.downloadExecutable } }
         }
       } catch (retryError) {
         if (

@@ -505,6 +505,7 @@ export function isTransientNetworkError(error, context = {}) {
   if (
     error?.name === 'DownloadCancelledError' ||
     error?.name === 'DownloadInterruptedError' ||
+    error?.name === 'DownloadPausedError' ||
     error?.isCancelled === true ||
     context?.isCancelled === true
   ) {
@@ -541,6 +542,18 @@ export function isTransientNetworkError(error, context = {}) {
     return false
   }
 
+  const code = error?.code
+  if ([DOWNLOAD_ERROR_CODES.NETWORK_ERROR, DOWNLOAD_ERROR_CODES.NETWORK_TIMEOUT, 'DNS_LOOKUP_FAILED'].includes(code)) {
+    return true
+  }
+  // Preserve typed terminal failures even when their diagnostic mentions a timeout.
+  if ((Object.hasOwn(DOWNLOAD_ERROR_CODES, code) &&
+      ![DOWNLOAD_ERROR_CODES.UNKNOWN_ERROR, DOWNLOAD_ERROR_CODES.YT_DLP_FAILED].includes(code)) ||
+      ['YOUTUBE_RATE_LIMITED', 'YOUTUBE_PO_TOKEN_REQUIRED', 'YOUTUBE_AUTH_REQUIRED', 'AUTH_REQUIRED',
+        'HTTP_FORBIDDEN', 'VIDEO_REMOVED', 'NO_FORMATS_FOUND', 'INVALID_URL', 'JS_CHALLENGE_FAILED'].includes(code)) {
+    return false
+  }
+
   // Inspect classified code
   const classified = classifyDownloadError(error, context)
   if (
@@ -548,6 +561,9 @@ export function isTransientNetworkError(error, context = {}) {
     classified.code === DOWNLOAD_ERROR_CODES.NETWORK_TIMEOUT
   ) {
     return true
+  }
+  if (![DOWNLOAD_ERROR_CODES.UNKNOWN_ERROR, DOWNLOAD_ERROR_CODES.YT_DLP_FAILED].includes(classified.code)) {
+    return false
   }
 
   // Inspect system error codes
@@ -570,6 +586,8 @@ export function isTransientNetworkError(error, context = {}) {
   }
 
   return (
+    (context.step === 'preparation' &&
+      /\b(?:enotfound|eai_again|econnrefused|econnreset|etimedout|ehostunreach|enetunreach)\b|timed out|temporary failure in name resolution|getaddrinfo\s+(?:enotfound|failed)|unable to connect/i.test(text)) ||
     text.includes('network is unreachable') ||
     text.includes('connection reset by peer') ||
     text.includes('connection timed out') ||

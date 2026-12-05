@@ -40,13 +40,14 @@ export function normalizeEditingSources(formats, formatIdCounts, readSizeEvidenc
       const calculated = seconds && bitrate ? Math.round(seconds * bitrate * 125) : null
       source.formatId = id
       source.formatIdAmbiguous = formatIdCounts.get(id) > 1
+      source.protocol = lower(format.protocol) || null
       source.declaredSize = exact ?? approximate
       source.fileSize = source.declaredSize ?? (safeBytes(calculated) ? calculated : null)
       source.isApproximate = source.fileSize !== null && exact === null
 
       // Only identical direct resources with corroborating metadata can share size evidence.
       // Keep resource URLs inside this function and exclude ranged or externally configured formats.
-      const protocol = lower(format.protocol)
+      const protocol = source.protocol
       if (!['http', 'https'].includes(protocol) || !/^https?:\/\//i.test(format.url ?? '') ||
           format.fragments || format.http_headers || !seconds || codecMissing(videoCodec) ||
           codecMissing(audioCodec) || (role !== 'audio' && (!positive(width) || !positive(height)))) return

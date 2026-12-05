@@ -1,4 +1,5 @@
 import { DownloadError, DOWNLOAD_ERROR_CODES } from '../downloadErrorService.js'
+import { describeTransfer } from '../../coreModules/downloadOptimization/transferPolicy.js'
 
 const SAFE_FORMAT_ID = /^[a-z0-9][a-z0-9_-]{0,79}$/i
 const VIDEO = new Set(['h264', 'hevc', 'av1', 'vp9', 'vp8'])
@@ -41,7 +42,7 @@ export function normalizeCodec(value) {
   return 'unknown'
 }
 
-function findEditingFormat(formats, quality) {
+function findEditingFormat(formats, quality, includeTransfer = false) {
   const sources = formats?.[EDITING_SOURCES] ?? formats
   const videos = Array.isArray(sources?.mp4Formats) ? sources.mp4Formats : []
   const audio = Array.isArray(sources?.audioFormats) ? sources.audioFormats : []
@@ -105,7 +106,8 @@ function findEditingFormat(formats, quality) {
         sourceBytes,
         sourceBytesIsEstimate: sourceBytes === null ? null : Boolean(video.isApproximate || track.isApproximate),
         estimatedRequiredBytes: safeBytes(requiredBytes) ? requiredBytes : null,
-        score
+        score,
+        ...(includeTransfer ? { transfer: describeTransfer({ video, audio: combined ? null : track }) } : {})
       }
     }
   }
@@ -128,7 +130,7 @@ export function addEditingAvailability(formats, sources) {
 }
 
 export function selectEditingFormat(formats, quality, { partialExtraction = false } = {}) {
-  const plan = findEditingFormat(formats, quality)
+  const plan = findEditingFormat(formats, quality, true)
   if (!plan) {
     throw new DownloadError(
       DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE,
@@ -140,6 +142,7 @@ export function selectEditingFormat(formats, quality, { partialExtraction = fals
   const exactId = (id) => /^\d+$/.test(id) ? id : 'all[format_id=' + id + ']'
   return {
     ...plan,
+    transfer: { ...plan.transfer, fragmentCandidate: false },
     selector: plan.combined
       ? exactId(plan.videoFormatId)
       : exactId(plan.videoFormatId) + '+' + exactId(plan.audioFormatId),
