@@ -12,8 +12,12 @@ const qualifiedStages = [
   'outputVerified', 'qualityVerified', 'performanceQualified', 'resourcesQualified'
 ]
 
-export function editingSoftwareArgs(threads = 4) {
-  return ['-c:v', SOFTWARE, '-preset', 'medium', '-crf', '19', '-pix_fmt', 'yuv420p',
+export function editingSoftwareArgs(threads = 4, { picture, decoder, filters } = {}) {
+  // D1.1 qualified fast for the 720p VP9 video-only encode with an AAC copy.
+  const useFast = threads === 4 && decoder === 4 && filters === 1 && picture?.codec_name === 'vp9' &&
+    picture.width === 1280 && picture.height === 720 && picture.pix_fmt === 'yuv420p' &&
+    picture.r_frame_rate === '24/1' && picture.avg_frame_rate === '24/1'
+  return ['-c:v', SOFTWARE, '-preset', useFast ? 'fast' : 'medium', '-crf', '19', '-pix_fmt', 'yuv420p',
     '-fps_mode', 'passthrough', '-threads:v', String(threads)]
 }
 

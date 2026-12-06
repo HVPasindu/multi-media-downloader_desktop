@@ -167,6 +167,36 @@ check('078–079', 'structured command is local, bounded by file paths and never
   assert.equal(args.at(-1), 'new-output.mp4')
 })
 
+test('D1.1 dispatch uses fast only for the qualified source and existing four-thread lease', () => {
+  const picture = { codec_name: 'vp9', width: 1280, height: 720,
+    r_frame_rate: '24/1', avg_frame_rate: '24/1' }
+  const lease = { decoder: 4, encoder: 4, filters: 1, audioEncoder: 0 }
+  const source = inspectEditingStreams(probe(picture), 720, 1280)
+  const legacy = editingConversionArgs('source.mp4', 'output.mp4', source, true, 4)
+  const baseline = editingConversionArgs('source.mp4', 'output.mp4', source, true, lease)
+  assert.equal(legacy[legacy.indexOf('-preset') + 1], 'medium')
+  assert.equal(baseline[baseline.indexOf('-preset') + 1], 'fast')
+  assert.equal(baseline[baseline.indexOf('-c:a') + 1], 'copy')
+  assert.equal(baseline[baseline.indexOf('-crf') + 1], '19')
+  assert.equal(baseline[baseline.indexOf('-fps_mode') + 1], 'passthrough')
+  assert.ok(baseline.includes('-progress'))
+  assert.ok(baseline.includes('-n'))
+
+  for (const [video, audio, budget] of [
+    [{ ...picture, codec_name: 'av1' }, {}, lease],
+    [{ ...picture, width: 720, height: 1280 }, {}, lease],
+    [{ ...picture, avg_frame_rate: '0/0' }, {}, lease],
+    [picture, { codec_name: 'opus' }, lease],
+    [picture, {}, { ...lease, decoder: 3 }],
+    [picture, {}, { ...lease, encoder: 3 }],
+    [picture, {}, { ...lease, filters: 0 }]
+  ]) {
+    const streams = inspectEditingStreams(probe(video, audio), video.height, video.width)
+    const args = editingConversionArgs('source.mp4', 'output.mp4', streams, true, budget)
+    assert.equal(args[args.indexOf('-preset') + 1], 'medium')
+  }
+})
+
 const hookPath = '../src/renderer/src/hooks/useDownloadDuplicateGuard.js'
 check('086–087', 'actual duplicate guard sends MP4 mode and drops stale responses', async () => {
   const hooks = registerHooks({

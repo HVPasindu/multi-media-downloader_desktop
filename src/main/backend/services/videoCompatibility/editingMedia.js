@@ -92,7 +92,9 @@ export function editingConversionArgs(source, output, streams, reportProgress = 
     '-map', '0:' + streams.picture.index, '-map', '0:' + streams.audio.index,
     ...(streams.copyVideo
       ? ['-c:v', 'copy']
-      : editingSoftwareArgs(threads.encoder)),
+      : editingSoftwareArgs(threads.encoder, streams.copyAudio ? {
+        picture: streams.picture, decoder: threads.decoder, filters: threads.filters
+      } : undefined)),
     ...(streams.copyAudio ? ['-c:a', 'copy'] : [
       '-c:a', 'aac', '-profile:a', 'aac_low', '-b:a', '192k',
       ...(threads.audioEncoder ? ['-threads:a', String(threads.audioEncoder)] : [])
