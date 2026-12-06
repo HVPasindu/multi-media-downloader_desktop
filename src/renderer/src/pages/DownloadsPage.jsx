@@ -486,7 +486,6 @@ export default function DownloadsPage() {
                 const isCompleted = item.status === 'completed'
                 const isFailed = item.status === 'failed'
                 const isCancelled = item.status === 'cancelled'
-                const showRecoveryInfo = isDownloading || isPaused || isInterrupted || isResuming
                 const itemIndex = offset + idx + 1
                 const retryButtonState = getRetryButtonState(retryingJobId, item.id)
 
@@ -544,7 +543,7 @@ export default function DownloadsPage() {
 
                     {/* Progress Bar & Numerical Metrics */}
                     <td className="py-3.5 px-4">
-                      {item.processing ? <EditingProcessingProgress processing={item.processing} /> : isDownloading ? (
+                      {item.processing ? <EditingProcessingProgress processing={item.processing} /> : (isDownloading || item.live) ? (
                         <LiveTransferProgress item={item} />
                       ) : (
                       <div className="flex flex-col gap-1.5">
@@ -556,39 +555,6 @@ export default function DownloadsPage() {
                         </div>
 
                         <progress aria-label="Download progress" max={100} value={item.progress} className="download-progress-bar h-2 w-full" />
-
-                        {/* Live Speed & ETA when downloading, paused, interrupted, or resuming */}
-                        {showRecoveryInfo && (
-                          <div className="flex items-center justify-between text-[10px] text-text-muted mt-0.5">
-                            {isPaused ? (
-                              <>
-                                <span className="text-purple-400 font-semibold">0 KB/s</span>
-                                <span className="text-purple-400 font-medium">Paused</span>
-                              </>
-                            ) : isInterrupted ? (
-                              <>
-                                <span className="text-amber-400 font-semibold">0 KB/s</span>
-                                <span className="text-amber-400 font-medium">
-                                  Waiting for connection
-                                </span>
-                              </>
-                            ) : isResuming ? (
-                              <>
-                                <span className="text-primary font-semibold">—</span>
-                                <span className="text-primary font-medium">Resuming...</span>
-                              </>
-                            ) : (
-                              <>
-                                <span className="text-primary font-semibold">
-                                  {item.speedText || '—'}
-                                </span>
-                                <span className="text-text-muted/80">
-                                  {item.etaText || 'Calculating...'}
-                                </span>
-                              </>
-                            )}
-                          </div>
-                        )}
                       </div>
                       )}
                     </td>
@@ -597,7 +563,7 @@ export default function DownloadsPage() {
                     <td className="py-3.5 px-4">
                       <StatusBadge
                         status={item.processing ? 'finalizing' : item.displayStatus || item.status}
-                        subtitle={isDownloading ? null : getStatusSubtitle(
+                        subtitle={isDownloading || item.live ? null : getStatusSubtitle(
                           item.statusText,
                           item.displayStatus || item.status
                         )}

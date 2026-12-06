@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { copyFile, mkdtemp, readdir, stat } from 'node:fs/promises'
+import { copyFile, mkdtemp, readdir, stat, writeFile } from 'node:fs/promises'
 import { registerHooks } from 'node:module'
 import { basename, join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -44,6 +44,24 @@ const runtime = {
         if (args[1] === tools['yt-dlp']) {
           const parent = args[args.indexOf('-P') + 1]
           const jobMarker = args[args.indexOf('-o') + 1].match(/\[job-\d+\]/)[0]
+          if (runtime.pauseReady) {
+            const file = join(parent, 'synthetic ' + jobMarker + '.f397.mp4.part')
+            await writeFile(file, Buffer.alloc(4000), { flag: 'wx' })
+            await writeFile(join(parent, 'synthetic ' + jobMarker + '.f397.mp4.ytdl'), '{}', { flag: 'wx' })
+            child.stdout.write('[download] 10% APPLAN2_FORMAT:"397" APPLAN2_PROGRESS:' +
+              JSON.stringify({ status: 'downloading', filename: file, downloaded_bytes: 4000, total_bytes: 30000 }) + '\n')
+            runtime.pauseReady.resolve(file)
+            if (runtime.syntheticDisconnect) child.emit('error', Object.assign(Error('fixture offline'), { code: 'ENETUNREACH' }))
+            return
+          }
+          if (runtime.resumeProof) {
+            const row = (await invoke(controller.getActiveDownloadProgressController)).data.data.find((entry) => entry.id === runtime.resumeProof.id)
+            assert.equal(row.bytes, 4000)
+            assert.equal(row.total, 45000)
+            assert.equal(row.percent, 8.9)
+            assert.equal(row.speed, null)
+            assert.equal(row.eta, null)
+          }
           if (runtime.diskFull) {
             child.emit('error', Object.assign(Error('Synthetic disk full'), { code: 'ENOSPC' }))
             return
@@ -170,8 +188,10 @@ const guard = {
   '../config/database.js': 'export const getDatabase=()=>globalThis.r1CodecFixture.sequelize',
   './executablePathService.js': toolGuard,
   './downloadPathService.js': 'export async function getDefaultDownloadPath(){return globalThis.r1CodecFixture.workspace}; export const resolveValidatedDownloadPath=getDefaultDownloadPath',
-  './processInterruptionService.js': 'export function resolveCtrlBreakHelperPath(){return "fixture-helper"}; export const gracefullyInterruptProcess=null, terminateProcessTree=null',
-  './networkRecoveryService.js': 'export function clearJobRetryState(){}; export function scheduleJobRetry(){throw Error("Unexpected timers")}; export const checkNetworkConnectivity=null',
+  './processInterruptionService.js': 'export function resolveCtrlBreakHelperPath(){return "fixture-helper"}; ' +
+    'export async function gracefullyInterruptProcess(entry){entry.childProcess.emit("close",1,"SIGTERM");return {success:true}}; export const terminateProcessTree=null',
+  './networkRecoveryService.js': 'export function clearJobRetryState(){}; export function scheduleJobRetry(id){' +
+    'const jobs=globalThis.r1CodecFixture.retryJobs;if(!jobs) throw Error("Unexpected timers");jobs.push(id)}; export const checkNetworkConnectivity=null',
   electron: 'export const app={}'
 }
 const hooks = registerHooks({
@@ -583,6 +603,92 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
           assert.equal(completed.job.downloaded_bytes, 45000)
         }
       }
+    }
+  })
+
+  await t.test('C3 managed manual pause and same-mode resume retain aggregate proof', async () => {
+    expectedHostname = 'youtube.com'
+    runtime.fixtureWidth = 640
+    runtime.fixtureHeight = 360
+    analyzer.setAnalyzerForTesting(async () => parsed([picture(), sound()]))
+    const job = await service.createDownloadJob(body)
+    runtime.pauseReady = Promise.withResolvers()
+    const timing = {}
+    service.setExecutionHooksForTesting({ onDownloadTiming: (stage, ms) => { timing['fresh_' + stage] = ms } })
+    const first = service.executeDownloadJob(job.id).catch((error) => error)
+    const partial = await runtime.pauseReady.promise
+    try {
+      const pauseStarted = performance.now()
+      const paused = await queue.pauseDownloadJob(job.id)
+      assert.equal(paused.outcome, 'paused')
+      await first
+      timing.pause_persist_ms = performance.now() - pauseStarted
+      const durable = await DownloadJob.findByPk(job.id)
+      assert.equal(durable.status, 'paused')
+      assert.equal(durable.downloaded_bytes, 4000)
+      assert.equal(durable.total_bytes, 45000)
+      const displayed = (await invoke(controller.listDownloadJobsController, null, { query: {} })).data.data.find((row) => row.id === job.id)
+      assert.ok(Number.isSafeInteger(displayed.retainedTransfer.attempt))
+      assert.deepEqual(displayed.retainedTransfer, { bytes: 4000, total: 45000, confidence: 'exact',
+        attempt: displayed.retainedTransfer.attempt })
+      assert.equal((await stat(partial)).size, 4000)
+      const queued = []
+      const resumeRequested = performance.now()
+      const resumed = await queue.resumeDownloadJob(job.id, { isOnline: true, enqueue: (id) => queued.push(id) })
+      timing.resume_request_to_queue_ms = performance.now() - resumeRequested
+      assert.equal(resumed.outcome, 'resumed')
+      assert.deepEqual(queued, [job.id])
+    } finally {
+      runtime.pauseReady = null
+      service.resetExecutionHooksForTesting()
+    }
+    runtime.resumeProof = { id: job.id }
+    service.setExecutionHooksForTesting({ onDownloadTiming: (stage, ms) => { timing['resumed_' + stage] = ms } })
+    try {
+      const result = await service.executeDownloadJob(job.id)
+      assert.equal(result.job.status, 'completed')
+      assert.equal(result.job.video_download_mode, 'editing')
+      assert.equal(result.job.downloaded_bytes, 45000)
+      assert.ok(timing.fresh_preparation >= 0 && timing.resumed_preparation >= 0)
+      console.log(JSON.stringify({ stage: 'c3_manual_resume_timings', timing }))
+    } finally {
+      runtime.resumeProof = null
+      service.resetExecutionHooksForTesting()
+    }
+  })
+
+  await t.test('C3 native-process double disconnect keeps verified retained data and registers once', async () => {
+    expectedHostname = 'youtube.com'
+    analyzer.setAnalyzerForTesting(async () => parsed([picture(), sound()]))
+    const job = await service.createDownloadJob({ ...body, videoDownloadMode: 'original' })
+    runtime.pauseReady = Promise.withResolvers()
+    runtime.retryJobs = []
+    runtime.syntheticDisconnect = true
+    try {
+      const running = service.executeDownloadJob(job.id).catch((error) => error)
+      const retained = await runtime.pauseReady.promise
+      const failure = await running
+      assert.equal(failure.code, 'NETWORK_ERROR')
+      const durable = await DownloadJob.findByPk(job.id)
+      assert.equal(durable.status, 'interrupted')
+      assert.equal(durable.downloaded_bytes, 4000)
+      assert.equal(durable.total_bytes, 45000)
+      assert.equal((await stat(retained)).size, 4000)
+      assert.deepEqual(runtime.retryJobs, [job.id])
+      assert.equal(service.getActiveDownloadProcess(job.id), null)
+      await queue.pauseDownloadJob(job.id)
+      assert.equal((await DownloadJob.findByPk(job.id)).status, 'paused')
+      const resumed = await queue.resumeDownloadJob(job.id, { isOnline: true, enqueue: () => {} })
+      assert.equal(resumed.outcome, 'resumed')
+      analyzer.setAnalyzerForTesting(async () => parsed([picture({ format_id: '399' }), sound()]))
+      const before = runtime.calls.length
+      await assert.rejects(() => service.executeDownloadJob(job.id), { code: 'FORMAT_UNAVAILABLE' })
+      assert.equal(runtime.calls.length, before)
+      assert.equal((await stat(retained)).size, 4000)
+    } finally {
+      runtime.pauseReady = null
+      runtime.retryJobs = null
+      runtime.syntheticDisconnect = false
     }
   })
 

@@ -576,4 +576,6 @@ node --loader file:///C:/Users/hvpmj/.gemini/antigravity/brain/9a69517e-1cad-488
 
 `GET /api/downloads/progress` uses the existing local bearer authentication and IPC bridge. It returns `{ success: true, data: [...] }` with up to two active attempts. No history lookup is performed. The job `id`, `attempt` and `sequence` order snapshots for display. They grant no process or job privileges.
 
+Download list and detail jobs may include `retainedTransfer` with `bytes`, nullable `total`, exact, estimated or unknown `confidence`, and the prior same-session `attempt`. The attempt orders snapshots for display only. A missing projection leaves the transfer total unknown for recovery presentation. Existing `progress` remains a durable lifecycle checkpoint.
+
 `bytes` and `total` describe retained transfer bytes. `confidence` is `exact`, `estimated` or `unknown`. An unknown `total` or `percent` is `null`. `speed` is bytes per second, and `eta` is approximate remaining transfer time in seconds. Both can be `null`. `age` is milliseconds since the last observed byte advance and `stalled` invalidates speed and ETA. `stage`, `finished` and optional R3 `processing` distinguish transfer from subsequent work. A transfer percentage of 100 means evidence of transfer completion. The existing durable status and verified file still determine successful job completion.

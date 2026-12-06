@@ -743,27 +743,6 @@ export async function resumeDownloadJob(jobId, options = {}) {
         ? options.isOnline
         : await checkNetworkConnectivity({ timeoutMs: 2500 }))
 
-    if (!isOnline) {
-      // If offline, transition to interrupted and schedule network recovery without fake downloading state
-      await DownloadJob.update(
-        {
-          status: 'interrupted',
-          error_message: 'Internet connection was lost. Waiting for network connection to resume...'
-        },
-        {
-          where: { id: jobId, status: 'paused' }
-        }
-      )
-      scheduleJobRetry(jobId)
-
-      return {
-        outcome: 'interrupted',
-        status: 'interrupted',
-        message:
-          'Internet connection is unavailable. Job marked as interrupted and will resume once connection is restored.'
-      }
-    }
-
     // Validate saved partial checkpoint if job has progress (Fix 04)
     let reconciledBytes = job.downloaded_bytes || 0
     let downloadPath = null
@@ -773,7 +752,7 @@ export async function resumeDownloadJob(jobId, options = {}) {
       downloadPath = null
     }
 
-    if (job.downloaded_bytes > 0 || job.progress > 0) {
+    if (!localEditingWork && (job.downloaded_bytes > 0 || job.progress > 0)) {
       if (!downloadPath) {
         return {
           outcome: 'checkpoint_invalid',
@@ -810,8 +789,8 @@ export async function resumeDownloadJob(jobId, options = {}) {
 
     // Transition job status to 'queued'
     const updatePayload = {
-      status: 'queued',
-      error_message: null
+      status: isOnline ? 'queued' : 'interrupted',
+      error_message: isOnline ? null : 'Internet connection is unavailable. Waiting for network connection to resume...'
     }
     if (reconciledBytes > 0) {
       updatePayload.downloaded_bytes = reconciledBytes
@@ -830,6 +809,15 @@ export async function resumeDownloadJob(jobId, options = {}) {
         outcome: 'conflict',
         status: currentJob?.status ?? 'conflict',
         message: 'Download job status changed before resume could complete'
+      }
+    }
+
+    if (!isOnline) {
+      scheduleJobRetry(jobId)
+      return {
+        outcome: 'interrupted',
+        status: 'interrupted',
+        message: 'Internet connection is unavailable. The job will resume once connection is restored.'
       }
     }
 

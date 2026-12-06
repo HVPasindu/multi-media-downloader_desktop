@@ -55,6 +55,9 @@ import { createTransferProgress, readProgressFormatId, isByteCount } from '../co
 import { createLineReader } from '../coreModules/liveProgress/lineReader.js'
 import { createProgressCheckpoint } from '../coreModules/liveProgress/progressCheckpoint.js'
 import {
+  checkRetainedSelection, forgetRetainedTransfer, getRetainedTransfer, rememberRetainedTransfer
+} from '../coreModules/liveProgress/transferContinuity.js'
+import {
   convertEditingSource,
   isVerifiedEditingPublication,
   timeEditingStage,
@@ -767,10 +770,9 @@ export async function claimQueuedDownloadJob(jobId) {
     error_message: null
   }
 
-  // Step 09.I - Preserve existing progress & downloaded bytes if job has existing progress (resuming job)
+  // A zero weighted lifecycle checkpoint does not invalidate separately verified retained bytes.
   if (job.progress == null || job.progress <= 0) {
     updatePayload.progress = 0
-    if (!isEditingJob(job)) updatePayload.downloaded_bytes = 0
   }
 
   const [updatedCount] = await DownloadJob.update(updatePayload, {
@@ -1862,6 +1864,7 @@ async function executeDownloadJobAttempt(jobId, options) {
     if (Number.isFinite(options.requestAt)) timingObserver('request_to_queue', options.queuedAt - options.requestAt)
   }
   const live = createTransferProgress(claimedJob.downloaded_bytes)
+  if (!(claimedJob.downloaded_bytes > 0)) forgetRetainedTransfer(jobId)
   startupEntry.liveProgress = live
   const timeStage = (stage, action) => timeEditingStage(timingObserver, stage, action)
   if (editing) startupEntry.editingProcessing = { current: null }
@@ -1889,8 +1892,8 @@ async function executeDownloadJobAttempt(jobId, options) {
   let lastScheduledBytes = claimedJob.downloaded_bytes || 0
   let latestObservedBytes = claimedJob.downloaded_bytes || 0
   let lastBytesWriteAt = 0
-  let lastScheduledTotalBytes = null
-  let lastScheduledTotalIsEstimate = false
+  let lastScheduledTotalBytes = claimedJob.total_bytes
+  let lastScheduledTotalIsEstimate = Boolean(claimedJob.total_bytes_is_estimate)
   let latestObservedTotalBytes = null
   let latestObservedTotalIsEstimate = false
   const checkpoint = createProgressCheckpoint(async ({ progress, bytes }) => {
@@ -1924,8 +1927,8 @@ async function executeDownloadJobAttempt(jobId, options) {
   const scheduleDownloadedBytes = (
     downloadedBytes,
     force = false,
-    totalBytes = null,
-    totalBytesIsEstimate = false
+    totalBytes = latestObservedTotalBytes,
+    totalBytesIsEstimate = latestObservedTotalIsEstimate
   ) => {
     // Validate byte count
     if (!Number.isSafeInteger(downloadedBytes) || downloadedBytes < 0) {
@@ -1936,20 +1939,13 @@ async function executeDownloadJobAttempt(jobId, options) {
     latestObservedBytes = Math.max(latestObservedBytes, downloadedBytes)
     downloadedBytes = latestObservedBytes
 
-    if (Number.isFinite(totalBytes) && totalBytes > 0) {
-      latestObservedTotalBytes = totalBytes
-      latestObservedTotalIsEstimate = Boolean(totalBytesIsEstimate)
-    }
-
-    const currentTotalBytes =
-      Number.isFinite(totalBytes) && totalBytes > 0 ? totalBytes : latestObservedTotalBytes
-    const currentTotalIsEstimate =
-      Number.isFinite(totalBytes) && totalBytes > 0
-        ? Boolean(totalBytesIsEstimate)
-        : latestObservedTotalIsEstimate
+    const currentTotalBytes = Number.isSafeInteger(totalBytes) && totalBytes >= downloadedBytes && totalBytes > 0
+      ? totalBytes : null
+    const currentTotalIsEstimate = currentTotalBytes !== null && Boolean(totalBytesIsEstimate)
+    latestObservedTotalBytes = currentTotalBytes
+    latestObservedTotalIsEstimate = currentTotalIsEstimate
 
     const totalChanged =
-      currentTotalBytes !== null &&
       (currentTotalBytes !== lastScheduledTotalBytes ||
         currentTotalIsEstimate !== lastScheduledTotalIsEstimate)
 
@@ -1978,15 +1974,24 @@ async function executeDownloadJobAttempt(jobId, options) {
     lastBytesWriteAt = now
 
     // Preserve the existing ordered database queue
-    checkpoint.schedule({ bytes: [downloadedBytes, currentTotalBytes, currentTotalIsEstimate] })
+    checkpoint.schedule({ bytes: [downloadedBytes, currentTotalBytes, currentTotalIsEstimate, true] })
   }
   startupEntry.flushForShutdown = async () => {
     scheduleDownloadedBytes(latestObservedBytes, true, latestObservedTotalBytes, latestObservedTotalIsEstimate)
     await flushProgress()
     if (progressWriteError) throw new DownloadError(DOWNLOAD_ERROR_CODES.DATABASE_ERROR)
   }
+  let selectedForTransfer = false
+  const retainedFields = (bytes) => {
+    const evidence = selectedForTransfer ? live.checkpoint()
+      : getRetainedTransfer({ id: jobId, status: 'paused', downloaded_bytes: bytes })
+    const total = bytes > 0 && evidence?.total >= bytes ? evidence.total : null
+    return { downloaded_bytes: bytes, total_bytes: total,
+      total_bytes_is_estimate: total !== null && evidence.confidence === 'estimated' }
+  }
 
   let executionErrorPersisted = false
+  let preserveConflictingPartial = false
   let acceptingNativeProgress = false
   const ownsNativeProgress = () => acceptingNativeProgress &&
     activeDownloadProcesses.get(jobId)?.executionToken === executionToken
@@ -2276,9 +2281,18 @@ async function executeDownloadJobAttempt(jobId, options) {
       throw new DownloadError(DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE,
         'The available source changed before the fresh download could start.')
     }
-    live.select(execution.transfer)
+    const retainedSelection = checkRetainedSelection(claimedJob, execution)
+    if (!execution.editingSource && retainedSelection === 'changed') {
+      preserveConflictingPartial = true
+      throw new DownloadError(DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE,
+        'The selected source or destination changed. Existing partial files were preserved.')
+    }
+    live.select(execution.transfer, { matchingRetainedPlan: retainedSelection === 'matching' })
+    selectedForTransfer = Boolean(execution.transfer)
     let transferEnded = false
+    let sawTransferEvent = false
     const streamTracker = createMultiStreamProgressTracker((event, id) => {
+      sawTransferEvent = true
       if (live.consume(event, id)) transferEnded = true
     })
 
@@ -2305,6 +2319,7 @@ async function executeDownloadJobAttempt(jobId, options) {
       // Structured output callback for both MP3 and MP4
       (line) => {
         if (!ownsNativeProgress()) return
+        sawTransferEvent = false
         const snapshot = streamTracker.consumeLine(line)
         const started = snapshot?.postprocess?.status === 'started' && snapshot.postprocess.postprocessor
         if (/^(?:FFmpeg)?Merger$/i.test(started || '') || line.startsWith('[Merger]')) {
@@ -2322,15 +2337,6 @@ async function executeDownloadJobAttempt(jobId, options) {
           if (timingObserver) mergeStarted = performance.now()
         }
 
-        if (!snapshot) {
-          return
-        }
-
-        // Sum downloaded network bytes from tracked streams
-        const totalDownloadedBytes = snapshot.streams.reduce((total, stream) => {
-          return total + stream.downloadedBytes
-        }, 0)
-
         let allStreamsFinished = false
 
         // Transition to 'finalizing' phase when all streams complete so that
@@ -2345,18 +2351,13 @@ async function executeDownloadJobAttempt(jobId, options) {
           }
         }
 
-        const totals = aggregateStreamTotals(snapshot.streams)
-
-        // Save downloaded bytes and total bytes for both formats
-        scheduleDownloadedBytes(
-          totalDownloadedBytes,
-          allStreamsFinished,
-          totals.totalBytes,
-          totals.totalBytesIsEstimate
-        )
+        if (sawTransferEvent) {
+          const transfer = live.checkpoint()
+          scheduleDownloadedBytes(transfer.bytes, allStreamsFinished, transfer.total, transfer.confidence === 'estimated')
+        }
 
         // MP4 needs separate overall progress calculation
-        if (claimedJob.output_format === 'mp4') {
+        if (snapshot && claimedJob.output_format === 'mp4') {
           const overallPercent = calculateMp4OverallProgress(snapshot)
 
           scheduleOverallProgress(overallPercent)
@@ -2689,15 +2690,14 @@ async function executeDownloadJobAttempt(jobId, options) {
           status: 'paused',
           error_message: null
         }
-        if (reconciledBytes > 0 || currentProgress === 0) {
-          updatePayload.downloaded_bytes = reconciledBytes
-        }
-
-        await DownloadJob.update(updatePayload, {
+        Object.assign(updatePayload, retainedFields(reconciledBytes))
+        const [updated] = await DownloadJob.update(updatePayload, {
           where: {
-            id: jobId
+            id: jobId, status: 'downloading'
           }
         })
+        if (updated !== 1) throw new DownloadError(DOWNLOAD_ERROR_CODES.DATABASE_ERROR)
+        if (selectedForTransfer) rememberRetainedTransfer(jobId, execution, reconciledBytes, live.checkpoint())
         clearJobRetryState(jobId)
         console.log(
           `[download] Job ${jobId} safely transitioned to 'paused' (verified bytes: ${reconciledBytes})`
@@ -2721,6 +2721,7 @@ async function executeDownloadJobAttempt(jobId, options) {
     // Step 09.G - Handle application shutdown interruption
     if (error instanceof DownloadInterruptedError) {
       try {
+        await startupEntry.flushForShutdown()
         const DownloadJob = getDatabase().models.DownloadJob
         await DownloadJob.update(
           {
@@ -2789,7 +2790,7 @@ async function executeDownloadJobAttempt(jobId, options) {
         }
 
         if (hasValidPartial) {
-          updatePayload.downloaded_bytes = reconciledBytes
+          Object.assign(updatePayload, retainedFields(reconciledBytes))
         } else {
           let cleanupFailed = false
           let cleanupErrorMsg = null
@@ -2814,7 +2815,7 @@ async function executeDownloadJobAttempt(jobId, options) {
             updatePayload.error_message = `Network interruption cleanup failed: ${cleanupErrorMsg}`
           } else {
             updatePayload.progress = 0
-            updatePayload.downloaded_bytes = 0
+            Object.assign(updatePayload, retainedFields(0))
           }
         }
 
@@ -2826,6 +2827,7 @@ async function executeDownloadJobAttempt(jobId, options) {
         })
 
         if (interruptedUpdatedCount === 1 && updatePayload.status === 'interrupted') {
+          if (selectedForTransfer) rememberRetainedTransfer(jobId, execution, updatePayload.downloaded_bytes, live.checkpoint())
           scheduleJobRetry(jobId)
         }
       } catch (statusError) {
@@ -2907,6 +2909,8 @@ async function executeDownloadJobAttempt(jobId, options) {
             status: 'queued',
             progress: 0,
             downloaded_bytes: 0,
+            total_bytes: null,
+            total_bytes_is_estimate: false,
             error_message: null
           },
           {
@@ -3079,7 +3083,7 @@ async function executeDownloadJobAttempt(jobId, options) {
       }
 
       // Keep the inspected source available for a same-mode retry of local processing.
-      if (editingSourceRetained) throw activeError
+      if (editingSourceRetained || preserveConflictingPartial) throw activeError
 
       // Safely clean up job-owned temporary workspace after failure
       try {
@@ -3290,7 +3294,8 @@ export async function updateDownloadJobDownloadedBytes(
   jobId,
   downloadedBytes,
   totalBytes = null,
-  totalBytesIsEstimate = false
+  totalBytesIsEstimate = false,
+  authoritativeTotal = false
 ) {
   // Validate incoming values
   if (!Number.isSafeInteger(jobId) || jobId <= 0) {
@@ -3310,6 +3315,9 @@ export async function updateDownloadJobDownloadedBytes(
   if (Number.isFinite(totalBytes) && totalBytes > 0) {
     updateFields.total_bytes = totalBytes
     updateFields.total_bytes_is_estimate = Boolean(totalBytesIsEstimate)
+  } else if (authoritativeTotal) {
+    updateFields.total_bytes = null
+    updateFields.total_bytes_is_estimate = false
   }
 
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -3333,6 +3341,8 @@ export async function updateDownloadJobDownloadedBytes(
           }
         })
         whereConditions.push({ total_bytes_is_estimate: { [Op.ne]: Boolean(totalBytesIsEstimate) } })
+      } else if (authoritativeTotal) {
+        whereConditions.push({ total_bytes: { [Op.ne]: null } })
       }
 
       const [updatedCount] = await DownloadJob.update(updateFields, {

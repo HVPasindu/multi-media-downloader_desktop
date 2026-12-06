@@ -696,13 +696,28 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
 
   const normalizedDownloadPath = path.resolve(downloadPath.trim())
   const validFiles = []
+  const retainedNames = new Set()
   let totalBytes = 0
+  const jobMarker = `[job-${jobId}]`
+  const isInside = (target) => {
+    const relative = path.relative(normalizedDownloadPath, target)
+    return relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)
+  }
+  const isPartialMedia = (name) => name.endsWith('.part') && !/\.part-frag\d+/i.test(name)
+  const isFinishedStream = (name) => name.includes(jobMarker) &&
+    /\.f[a-z0-9_-]+\.(?:mp4|m4a|webm|mkv|aac|opus|mp3|ts)$/i.test(name)
+  const countMedia = (name, file, fileStat, inWorkspace = false) => {
+    if ((!isPartialMedia(name) && !(inWorkspace && isFinishedStream(name))) || !fileStat.isFile() || fileStat.size <= 0) return
+    const key = name.toLowerCase().replace(/\.part$/, '')
+    if (retainedNames.has(key)) return
+    retainedNames.add(key)
+    validFiles.push({ path: file, size: fileStat.size })
+    totalBytes += fileStat.size
+  }
 
   // 1. Check target downloadPath for yt-dlp .part files belonging to this job
   try {
     const entries = await readdir(normalizedDownloadPath)
-    const jobMarker = `[job-${jobId}]`
-
     for (const entry of entries) {
       if (!entry.includes(jobMarker)) continue
       const isPart =
@@ -728,7 +743,7 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
           }
           // Ensure realpath stays inside download directory
           const realTarget = await realpath(fullPath)
-          if (!realTarget.toLowerCase().startsWith(normalizedDownloadPath.toLowerCase())) {
+          if (!isInside(realTarget)) {
             return {
               isValid: false,
               partialBytes: 0,
@@ -739,10 +754,7 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
               isResumable: false
             }
           }
-          if (fileStat.isFile() && fileStat.size > 0) {
-            validFiles.push({ path: fullPath, size: fileStat.size })
-            totalBytes += fileStat.size
-          }
+          countMedia(entry, fullPath, fileStat)
         } catch {
           // File may have been removed or locked
         }
@@ -771,7 +783,7 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
 
     if (tempDirStat.isDirectory()) {
       const realTempDir = await realpath(jobTempPath)
-      if (!realTempDir.toLowerCase().startsWith(normalizedDownloadPath.toLowerCase())) {
+      if (!isInside(realTempDir)) {
         return {
           isValid: false,
           partialBytes: 0,
@@ -800,7 +812,7 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
             }
           }
           const realFile = await realpath(fullTempPath)
-          if (!realFile.toLowerCase().startsWith(normalizedDownloadPath.toLowerCase())) {
+          if (!isInside(realFile)) {
             return {
               isValid: false,
               partialBytes: 0,
@@ -811,10 +823,7 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
               isResumable: false
             }
           }
-          if (fileStat.isFile() && fileStat.size > 0) {
-            validFiles.push({ path: fullTempPath, size: fileStat.size })
-            totalBytes += fileStat.size
-          }
+          countMedia(tempEntry, fullTempPath, fileStat, true)
         } catch {
           // Ignore
         }

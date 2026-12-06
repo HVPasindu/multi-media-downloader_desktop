@@ -21,6 +21,7 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
   let stage = 'preparing'
   let records = []
   let observed = false
+  let retainedPlanMatches = false
   let unattributed = 0
   let missingIdentity = false
   let identityConflict = false
@@ -35,21 +36,26 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
   let published = null
   let dirty = false
 
+  function checkpoint() {
+    const sum = records.reduce((total, item) => total + item.bytes, 0)
+    const bytes = Math.max(offset, unattributed, isByteCount(sum) ? sum : 0)
+    const offsetAccountedFor = retainedPlanMatches || offset === 0 || records.length === 1 || records.every((r) => r.seen)
+    const known = (observed || retainedPlanMatches) && !missingIdentity && !identityConflict && offsetAccountedFor && records.length > 0 &&
+      records.every((r) => isTotal(r.total) && r.total >= r.bytes)
+    const sumTotal = known ? records.reduce((total, r) => total + r.total, 0) : null
+    const total = isTotal(sumTotal) && sumTotal >= bytes ? sumTotal : null
+    const confidence = total === null ? 'unknown' : records.some((r) => !r.exact) ? 'estimated' : 'exact'
+    return { bytes, total, confidence, attempt }
+  }
+
   function publish(time, force = false) {
     if (!force && time - lastPublished < SAMPLE_MS) {
       dirty = true
       return
     }
     dirty = false
-    const sum = records.reduce((total, item) => total + item.bytes, 0)
-    const bytes = Math.max(offset, unattributed, isByteCount(sum) ? sum : 0)
-    const offsetAccountedFor = offset === 0 || records.length === 1 || records.every((r) => r.seen)
-    const known = observed && !missingIdentity && !identityConflict && offsetAccountedFor && records.length > 0 &&
-      records.every((r) => isTotal(r.total) && r.total >= r.bytes)
-    const sumTotal = known ? records.reduce((total, r) => total + r.total, 0) : null
-    const total = isTotal(sumTotal) && sumTotal >= bytes ? sumTotal : null
-    const confidence = total === null ? 'unknown' : records.some((r) => !r.exact) ? 'estimated' : 'exact'
-    const percent = finished ? 100 : total && stage === 'downloading'
+    const { bytes, total, confidence } = checkpoint()
+    const percent = finished ? 100 : total && (stage === 'downloading' || retainedPlanMatches)
       ? Math.min(99.9, Math.round((bytes / total) * 1000) / 10) : null
     const seconds = total > bytes && speed > 0 && stage === 'downloading'
       ? Math.max(1, Math.round((total - bytes) / speed)) : null
@@ -67,7 +73,8 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
 
   publish(now(), true)
   return {
-    select(transfer) {
+    select(transfer, { matchingRetainedPlan = false } = {}) {
+      retainedPlanMatches = offset > 0 && matchingRetainedPlan
       const streams = (transfer?.streams ?? []).slice(0, 2)
       const ids = new Set(streams.map(({ id }) => id))
       identityConflict = streams.some(({ id, identityAmbiguous }) =>
@@ -152,6 +159,7 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
       else if (newlyFinished) publish(now(), true)
     },
     setStage,
+    checkpoint,
     firstBytesAt: () => firstBytesAt,
     lastBytesAt: () => lastBytesAt,
     snapshot() {

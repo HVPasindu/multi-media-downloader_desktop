@@ -148,29 +148,12 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
       if (hasValidPartial) {
         updatePayload.downloaded_bytes = reconciledBytes
       } else {
-        let cleanupFailed = false
-        let cleanupErrorMsg = null
-        if (downloadPath) {
-          try {
-            const cleanResult = await cleanupJobTemporaryFiles(job.id, downloadPath)
-            if (cleanResult && cleanResult.success === false) {
-              cleanupFailed = true
-              cleanupErrorMsg = cleanResult.error || 'Failed to cleanup temporary files'
-            }
-          } catch (cleanErr) {
-            cleanupFailed = true
-            cleanupErrorMsg = cleanErr.message
-          }
-        }
-        if (cleanupFailed) {
-          await job.update({
-            status: 'failed',
-            error_message: `Recovery cleanup failed: ${cleanupErrorMsg}`
-          })
-          continue
-        }
+        // Offline startup can withhold unverified counts without touching
+        // artifacts. The existing online recovery path handles unusable data.
         updatePayload.progress = 0
         updatePayload.downloaded_bytes = 0
+        updatePayload.total_bytes = null
+        updatePayload.total_bytes_is_estimate = false
       }
 
       const originalStatus = job.status
@@ -185,7 +168,8 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
     }
 
     // Online recovery flow:
-    if (job.status === 'downloading' || job.status === 'interrupted') {
+    if (job.status === 'downloading' || job.status === 'interrupted' ||
+        (job.status === 'queued' && (job.downloaded_bytes > 0 || job.progress > 0))) {
       if (!downloadPath) {
         await job.update({
           status: 'failed',
@@ -257,6 +241,8 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
           status: 'queued',
           progress: 0,
           downloaded_bytes: 0,
+          total_bytes: null,
+          total_bytes_is_estimate: false,
           error_message: null
         })
         console.log(`[recovery] Unverified job ${job.id} reset to zero for fresh restart`)

@@ -398,6 +398,7 @@ export function normalizeDownloadJob(job, speedTracker = null) {
     progress: isCancelled ? 0 : progress,
     progressText: isCancelled ? '0 B' : progressText,
     processing,
+    retainedTransfer: job.retainedTransfer ?? null,
     speedText: isCancelled ? null : speedText,
     etaText: isCancelled ? null : etaText,
     etaDisplay: isCancelled ? null : etaDisplay,

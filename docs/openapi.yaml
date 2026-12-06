@@ -709,6 +709,8 @@ components:
           type: number
         total_bytes:
           type: [number, 'null']
+        retainedTransfer:
+          $ref: '#/components/schemas/RetainedTransfer'
         error_message:
           type: [string, 'null']
         created_at:
@@ -719,6 +721,16 @@ components:
           type: object
         file:
           type: [object, 'null']
+
+    RetainedTransfer:
+      type: object
+      description: Same-session verified retained transfer evidence for a recoverable job.
+      required: [bytes, total, confidence, attempt]
+      properties:
+        bytes: { type: integer, minimum: 1 }
+        total: { type: [integer, 'null'], minimum: 1 }
+        confidence: { type: string, enum: [exact, estimated, unknown] }
+        attempt: { type: integer, minimum: 1, description: Prior attempt for display ordering only }
 
     JobDetailsResponse:
       type: object
@@ -733,6 +745,9 @@ components:
           properties:
             job:
               type: object
+              properties:
+                retainedTransfer:
+                  $ref: '#/components/schemas/RetainedTransfer'
             file:
               type: [object, 'null']
 

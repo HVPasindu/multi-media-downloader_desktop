@@ -201,6 +201,8 @@ test('C1-THEME both actual pages use the active appearance variables for all met
   const { default: DownloaderPage } = await import('../src/renderer/src/pages/DownloaderPage.jsx')
   const { default: DownloadsPage } = await import('../src/renderer/src/pages/DownloadsPage.jsx')
   const { MemoryRouter } = await import('react-router-dom')
+  const { withLiveProgress } = await import('../src/renderer/src/coreModules/liveProgress/LiveTransferProgress.jsx')
+  const { normalizeDownloadJob } = await import('../src/renderer/src/utils/downloadPresentation.js')
   const {
     THEME_PRESETS, BACKGROUND_PRESETS, setPresetTheme, setCustomTheme,
     setBackgroundPreset, setCustomBackgroundHex, deriveBackgroundPalette
@@ -217,7 +219,15 @@ test('C1-THEME both actual pages use the active appearance variables for all met
     quality: '360p', progress: 45, downloaded_bytes: 183100000, total_bytes: 277900000,
     media: { id: 1, title: 'Theme fixture', platform: 'youtube' } }
   const processingJob = { ...active, id: 89, status: 'downloading', progress: 99 }
-  const paused = { ...active, id: 90, status: 'paused' }
+  const pausedBytes = Math.round(47.2 * 1048576)
+  const pausedTotal = Math.round(616.6 * 1048576)
+  const paused = { ...active, id: 90, status: 'paused', progress: 0, downloaded_bytes: pausedBytes,
+    total_bytes: pausedTotal, retainedTransfer: { bytes: pausedBytes, total: pausedTotal, confidence: 'exact', attempt: 8 } }
+  const obsolete = { attempt: 8, stage: 'downloading', total: pausedTotal, bytes: pausedBytes + 100, speed: 9000, eta: 11 }
+  assert.equal(withLiveProgress(normalizeDownloadJob(paused), obsolete).live.stage, 'paused')
+  assert.equal(withLiveProgress(normalizeDownloadJob({ ...paused, status: 'downloading' }), obsolete).live.stage, 'restoring')
+  assert.equal(withLiveProgress(normalizeDownloadJob({ ...paused, status: 'interrupted', retainedTransfer: null }), obsolete)
+    .live.total, null)
   const frozen = { id: 88, attempt: 10, sequence: 1, stage: 'downloading', bytes: active.downloaded_bytes,
     total: active.total_bytes, confidence: 'exact', percent: 65.9, finished: false, speed: 3000000, eta: 32 }
   let transfer = frozen
@@ -246,8 +256,10 @@ test('C1-THEME both actual pages use the active appearance variables for all met
       const editing = await waitForDom(env, () => meter('Converting video'))
       assert.equal(editing.value, 50)
       const fallback = meter('Download progress')
-      assert.equal(fallback.value, 45)
+      assert.equal(fallback.value, 7.7)
       assert.match(fallback.parentElement.textContent, /Paused/)
+      assert.match(fallback.parentElement.textContent, /47\.2 MB \/ 616\.6 MB.*7\.7%.*0 KB\/s/)
+      assert.doesNotMatch(fallback.parentElement.textContent, /remaining/)
       assert.equal(live.max, 100)
       const style = env.window.document.documentElement.style
       const metrics = live.parentElement.textContent

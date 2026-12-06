@@ -1697,7 +1697,6 @@ export default function DownloaderPage() {
                   const isCompleted = item.status === 'completed'
                   const isFailed = item.status === 'failed'
                   const isCancelled = item.status === 'cancelled'
-                  const showProgress = isDownloading || isPaused || isInterrupted || isResuming
 
                   return (
                     <div
@@ -1726,51 +1725,10 @@ export default function DownloaderPage() {
                             {item.format} • {item.quality}
                           </span>
                           {isCompleted && item.fileBytes > 0 && <span>{item.fileSize}</span>}
-                          {isInterrupted && (
-                            <span className="text-amber-400 font-semibold">0 KB/s</span>
-                          )}
-                          {isPaused && (
-                            <span className="text-purple-400 font-semibold">0 KB/s</span>
-                          )}
                         </div>
 
-                        {/* Downloading, Paused, Interrupted & Resuming state: active progress bar */}
-                        {item.processing && <EditingProcessingProgress processing={item.processing} />}
-                        {isDownloading && !item.processing && <LiveTransferProgress item={item} />}
-                        {showProgress && !isDownloading && (
-                          <div className="mt-1.5 flex flex-col gap-1">
-                            <div className="flex items-center justify-between text-[10px]">
-                              <span className="text-text-muted">
-                                {item.progressText !== '0 B'
-                                  ? item.progressText
-                                  : item.fileSize || item.size}
-                              </span>
-                              <span className="text-text font-bold">{item.progress}%</span>
-                            </div>
-                            <progress aria-label="Download progress" max={100} value={item.progress} className="download-progress-bar h-1.5 w-full" />
-                            {isPaused ? (
-                              <div className="text-[10px] text-purple-400 font-medium flex items-center gap-1.5">
-                                <Pause className="w-3 h-3" />
-                                Paused ({item.progress}%)
-                              </div>
-                            ) : isInterrupted ? (
-                              <div className="text-[10px] text-amber-400 font-medium flex items-center gap-1.5">
-                                <span className="inline-block w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-                                Waiting for connection
-                              </div>
-                            ) : isResuming ? (
-                              <div className="text-[10px] text-primary font-medium flex items-center gap-1.5">
-                                <span className="inline-block w-1.5 h-1.5 rounded-full bg-primary animate-pulse" />
-                                Resuming...
-                              </div>
-                            ) : item.etaDisplay ? (
-                              <div className="text-[10px] text-text-muted/80">
-                                Estimated time remaining:{' '}
-                                <span className="text-text font-medium">{item.etaDisplay}</span>
-                              </div>
-                            ) : null}
-                          </div>
-                        )}
+                        {item.processing ? <EditingProcessingProgress processing={item.processing} />
+                          : (isDownloading || item.live) && <LiveTransferProgress item={item} />}
 
                         {/* Completed state */}
                         {isCompleted && (
