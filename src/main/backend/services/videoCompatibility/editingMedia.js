@@ -82,15 +82,21 @@ export function editingProbeArgs(filePath) {
 }
 
 export function editingConversionArgs(source, output, streams, reportProgress = false, threadBudget = 4) {
+  const threads = typeof threadBudget === 'number'
+    ? { decoder: threadBudget, encoder: threadBudget, filters: 0 } : threadBudget
   return [
     '-nostdin', '-hide_banner', '-loglevel', 'error', '-xerror', '-n',
     ...(reportProgress ? ['-nostats', '-stats_period', '0.5', '-progress', 'pipe:1'] : []),
-    ...LOCAL_MOV_ARGS, '-threads', String(threadBudget), '-noautorotate', '-i', source,
+    ...(threads.filters ? ['-filter_threads', String(threads.filters)] : []),
+    ...LOCAL_MOV_ARGS, '-threads', String(threads.decoder), '-noautorotate', '-i', source,
     '-map', '0:' + streams.picture.index, '-map', '0:' + streams.audio.index,
     ...(streams.copyVideo
       ? ['-c:v', 'copy']
-      : editingSoftwareArgs(threadBudget)),
-    ...(streams.copyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-profile:a', 'aac_low', '-b:a', '192k']),
+      : editingSoftwareArgs(threads.encoder)),
+    ...(streams.copyAudio ? ['-c:a', 'copy'] : [
+      '-c:a', 'aac', '-profile:a', 'aac_low', '-b:a', '192k',
+      ...(threads.audioEncoder ? ['-threads:a', String(threads.audioEncoder)] : [])
+    ]),
     '-map_metadata', '-1', '-map_chapters', '-1', '-movflags', '+faststart', '-f', 'mp4', output
   ]
 }
@@ -162,7 +168,7 @@ export async function timeEditingStage(observer, stage, action) {
 
 export async function convertEditingSource(
   { source, workspace, downloadPath, height, width },
-  { probe, run, preflight, assertActive, onStage, onTiming, threadBudget }
+  { probe, run, preflight, assertActive, onStage, onTiming, threadBudget, reserveProcessing }
 ) {
   await assertRealPathInsideDirectory(source.path, workspace)
   onStage?.('preparing')
@@ -179,7 +185,6 @@ export async function convertEditingSource(
     const direct = await timeEditingStage(onTiming, 'processing_plan', () =>
       isDirectEditingMp4(inputHandle, source.bytes, input, streams))
     await unchangedInput()
-    await timeEditingStage(onTiming, 'disk_preflight', () => preflight(direct ? 0 : source.bytes))
     assertActive()
     const destination = join(downloadPath, basename(source.path))
     await assertRealPathInsideDirectory(destination, downloadPath)
@@ -207,6 +212,7 @@ export async function convertEditingSource(
     }
 
     if (direct) {
+      await timeEditingStage(onTiming, 'disk_preflight', () => preflight(0))
       onStage?.('verifying')
       verifyEditingOutput(input, height, streams.picture.width)
       return await publish(source.path, inputHandle, inputInfo)
@@ -215,10 +221,26 @@ export async function convertEditingSource(
     const temporary = join(workspace, 'editing-' + randomUUID() + '.mp4')
     await assertRealPathInsideDirectory(temporary, downloadPath)
     const stage = !streams.copyVideo ? 'converting_video' : !streams.copyAudio ? 'converting_audio' : 'remuxing'
-    onStage?.(stage)
-    const onProgress = onStage && createEditingProgress(input.format.duration, (percent, eta) => onStage(stage, percent, eta))
-    await timeEditingStage(onTiming, stage, () =>
-      run(editingConversionArgs(source.path, temporary, streams, Boolean(onProgress), threadBudget), onProgress))
+    const lease = reserveProcessing && await timeEditingStage(onTiming, 'processing_reservation', () =>
+      reserveProcessing({
+        video: !streams.copyVideo,
+        audio: !streams.copyAudio,
+        heavy: (!streams.copyVideo && streams.picture.width * streams.picture.height >= 3840 * 2160) ||
+          source.bytes >= 256 * 1024 * 1024
+      }, () => onStage?.('waiting_for_processing')))
+    try {
+      assertActive()
+      if (reserveProcessing && !lease) throw incompatible()
+      await timeEditingStage(onTiming, 'disk_preflight', () => preflight(source.bytes))
+      await unchangedInput()
+      assertActive()
+      onStage?.(stage)
+      const onProgress = onStage && createEditingProgress(input.format.duration, (percent, eta) => onStage(stage, percent, eta))
+      await timeEditingStage(onTiming, stage, () =>
+        run(editingConversionArgs(source.path, temporary, streams, Boolean(onProgress), lease || threadBudget), onProgress))
+    } finally {
+      lease?.release()
+    }
     await unchangedInput()
 
     const info = await lstat(temporary, { bigint: true })

@@ -55,7 +55,7 @@ import { findOriginalMp4Source } from './videoCompatibility/originalSourceSelect
 import { createTransferProgress, readProgressFormatId, isByteCount } from '../coreModules/liveProgress/transferProgress.js'
 import { createLineReader } from '../coreModules/liveProgress/lineReader.js'
 import { createProgressCheckpoint } from '../coreModules/liveProgress/progressCheckpoint.js'
-import { editingThreadBudget } from '../coreModules/resourceManagement/editingThreadBudget.js'
+import { createEditingProcessingBudget } from '../coreModules/resourceManagement/editingThreadBudget.js'
 import {
   captureTransferCheckpoint, checkRetainedSelection, getRetainedTransfer, readTransferCheckpoint,
   reconcileTransferCheckpoint, withholdTransferCheckpoint
@@ -94,6 +94,7 @@ export const SUPPORTED_MP3_BITRATES = Object.freeze([128, 192, 320])
 
 // Track yt-dlp processes for actively running jobs
 const activeDownloadProcesses = new Map()
+const editingProcessingBudget = createEditingProcessingBudget(availableParallelism())
 
 // Helper to detect transient SQLite lock/busy errors across Sequelize and sqlite3 driver
 export function isSqliteBusyError(error) {
@@ -190,6 +191,7 @@ export async function shutdownActiveDownloads({ timeoutMs = 5000 } = {}) {
 
   for (const [, processEntry] of jobEntries) {
     processEntry.shutdownRequested = true
+    processEntry.processingAbort?.abort()
   }
 
   await Promise.allSettled(
@@ -532,6 +534,7 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
             processEntry.liveProgress = existingEntry.liveProgress
             processEntry.flushForShutdown = existingEntry.flushForShutdown
             processEntry.executionSettled = existingEntry.executionSettled
+            processEntry.processingAbort = existingEntry.processingAbort
             processEntry.cancelRequested = Boolean(existingEntry.cancelRequested)
             processEntry.pauseRequested = Boolean(existingEntry.pauseRequested)
             processEntry.shutdownRequested = Boolean(existingEntry.shutdownRequested)
@@ -961,6 +964,7 @@ export async function cancelRunningDownload(jobId, timeoutMs = 4000) {
     processEntry.phase === 'starting' ||
     (!processEntry.childProcess && processEntry.phase === 'finalizing')
   ) {
+    processEntry.processingAbort?.abort()
     if (processEntry.managedByJobExecutor && processEntry.cancelPersistedPromise) {
       const persistResult = await Promise.race([
         processEntry.cancelPersistedPromise,
@@ -1896,7 +1900,10 @@ async function executeDownloadJobAttempt(jobId, options) {
   const live = createTransferProgress(claimedJob.downloaded_bytes)
   startupEntry.liveProgress = live
   const timeStage = (stage, action) => timeEditingStage(timingObserver, stage, action)
-  if (editing) startupEntry.editingProcessing = { current: null }
+  if (editing) {
+    startupEntry.editingProcessing = { current: null }
+    startupEntry.processingAbort = new AbortController()
+  }
   const reportEditingStage = (stage, percent = null, eta = null) => {
     if (activeDownloadProcesses.get(jobId)?.executionToken === startupEntry.executionToken) {
       startupEntry.editingProcessing.current = { stage, percent, eta, updatedAt: performance.now() }
@@ -2548,11 +2555,17 @@ async function executeDownloadJobAttempt(jobId, options) {
           assertActive: checkEditingInterruption,
           onStage: reportEditingStage,
           onTiming: timingObserver,
-          threadBudget: editingThreadBudget(availableParallelism(), activeDownloadProcesses.size),
+          reserveProcessing: (profile, onWaiting) => {
+            checkEditingInterruption()
+            return editingProcessingBudget.acquire(executionToken, {
+              ...profile, companion: activeDownloadProcesses.size > 1
+            }, startupEntry.processingAbort.signal, onWaiting)
+          },
           run: async (args, onProgress) => {
             const executablePath = await requireEditingExecutable(
               await resolveFFmpegPath(), DOWNLOAD_ERROR_CODES.FFMPEG_NOT_FOUND
             )
+            checkEditingInterruption()
             await runManagedMediaProcess(args, null, onProgress, {
               jobId, managedByJobExecutor: true, localConversion: true, executablePath
             })

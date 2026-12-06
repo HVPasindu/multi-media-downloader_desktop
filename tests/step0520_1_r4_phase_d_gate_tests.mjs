@@ -11,7 +11,9 @@ import { promisify } from 'node:util'
 import { createManagedEnv } from './step0520_1_r4_phase_c3_2_tests.mjs'
 import { verifyJobPartialDownload } from '../src/main/backend/services/downloadCleanupService.js'
 
-const scope = resolve('dist-store', 'STEP_0520_1_R4_PHASE_D_FAST_FINALIZING_TEST_WORKSPACE')
+const scopeName = process.env.APPLAN2_C3_WORKSPACE || 'STEP_0520_1_R4_PHASE_D_FAST_FINALIZING_TEST_WORKSPACE'
+assert.match(scopeName, /^STEP_0520_1_R4_PHASE_D1?_[A-Z_]+_TEST_WORKSPACE$/)
+const scope = resolve('dist-store', scopeName)
 assert.equal(await realpath(scope), scope)
 const exec = promisify(execFile)
 const lookup = dns.promises.lookup

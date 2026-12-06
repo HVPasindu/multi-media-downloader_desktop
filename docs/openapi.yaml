@@ -95,7 +95,7 @@ paths:
                           properties:
                             stage:
                               type: string
-                              enum: [merging, preparing, remuxing, converting_video, converting_audio, verifying, saving]
+                              enum: [merging, preparing, waiting_for_processing, remuxing, converting_video, converting_audio, verifying, saving]
                             percent: { type: [integer, 'null'], minimum: 0, maximum: 99 }
                             eta: { type: integer, minimum: 1, description: 'Approximate remaining processing seconds when fresh measured evidence is available' }
         '401':

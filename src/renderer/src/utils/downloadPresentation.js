@@ -6,6 +6,7 @@ export { formatBytes } from './mediaMetadata.js'
 const EDITING_STAGES = new Map([
   ['merging', 'Merging streams'],
   ['preparing', 'Preparing video'],
+  ['waiting_for_processing', 'Waiting for processing resources'],
   ['remuxing', 'Preparing video for editing'],
   ['converting_video', 'Converting video'],
   ['converting_audio', 'Converting audio'],

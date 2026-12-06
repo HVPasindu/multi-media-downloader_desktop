@@ -12,6 +12,10 @@ import {
   convertEditingSource, editingConversionArgs, findEditingSource, isVerifiedEditingPublication
 } from '../src/main/backend/services/videoCompatibility/editingMedia.js'
 
+const scopeName = process.env.APPLAN2_C3_WORKSPACE || 'STEP_0520_1_R4_PHASE_D_FAST_FINALIZING_TEST_WORKSPACE'
+assert.match(scopeName, /^STEP_0520_1_R4_PHASE_D1?_[A-Z_]+_TEST_WORKSPACE$/)
+const scope = resolve('dist-store', scopeName)
+
 test('D CPU budget reserves headroom within the existing two-job queue without changing the codec policy', () => {
   const streams = { picture: { index: 0 }, audio: { index: 1 }, copyVideo: false, copyAudio: true }
   for (const [available, active, expected] of [[1, 1, 1], [2, 2, 1], [4, 2, 2], [6, 2, 3], [8, 2, 4], [4, 1, 4]]) {
@@ -84,7 +88,6 @@ test('D conversion ETA requires advancing media timestamps and resets per attemp
 })
 
 test('D direct publication requires local sample references, exact data extents and clean layout', async () => {
-  const scope = resolve('dist-store', 'STEP_0520_1_R4_PHASE_D_FAST_FINALIZING_TEST_WORKSPACE')
   assert.equal(await realpath(scope), scope)
   const folder = await mkdtemp(join(scope, 'mp4-policy-'))
   const inputs = join(scope, 'comparison', 'inputs')
@@ -123,7 +126,6 @@ test('D direct publication requires local sample references, exact data extents 
 })
 
 test('D direct publication binds verification to the source and never overwrites', async () => {
-  const scope = resolve('dist-store', 'STEP_0520_1_R4_PHASE_D_FAST_FINALIZING_TEST_WORKSPACE')
   assert.equal(await realpath(scope), scope)
   const fixture = join(scope, 'comparison', 'inputs', 'clean-compatible.mp4')
   for (const outcome of ['published', 'conflict', 'cancelled']) {

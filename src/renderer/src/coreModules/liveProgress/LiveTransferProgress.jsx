@@ -4,6 +4,7 @@ import { formatDownloadSpeed, formatEta } from '../../utils/downloadPresentation
 const STAGES = {
   finishing_transfer: 'Waiting for the next stage',
   merging: 'Merging streams', preparing: 'Preparing video', remuxing: 'Preparing video for editing',
+  waiting_for_processing: 'Waiting for processing resources',
   converting_video: 'Converting video', converting_audio: 'Converting audio', verifying: 'Verifying output',
   saving: 'Saving file'
 }

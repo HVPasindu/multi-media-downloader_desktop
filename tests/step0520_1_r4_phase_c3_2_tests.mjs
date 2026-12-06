@@ -47,7 +47,7 @@ import {
 
 const execFileAsync = promisify(execFile)
 const scope = process.env.APPLAN2_C3_WORKSPACE || 'STEP_0520_1_R4_PHASE_C3_2_RECOVERY_RELIABILITY_TEST_WORKSPACE'
-assert.match(scope, /^STEP_0520_1_R4_PHASE_(?:C3_[23]|D)_[A-Z_]+_TEST_WORKSPACE$/)
+assert.match(scope, /^STEP_0520_1_R4_PHASE_(?:C3_[23]|D1?)_[A-Z_]+_TEST_WORKSPACE$/)
 const root = resolve('dist-store', scope)
 const fixture = join(root, 'media', 'compatible-avc [job-26].mp4')
 const tools = Object.fromEntries(
@@ -238,6 +238,15 @@ async function runUiAndAppearanceVerification() {
         processingSnapshot = { ...processingSnapshot, sequence: 2,
           processing: { stage: 'converting_video', percent: 65 } }
         await waitForDom(env, () => !/remaining in processing/.test(convMeter.parentElement.textContent))
+        processingSnapshot = { ...processingSnapshot, sequence: 3,
+          processing: { stage: 'waiting_for_processing', percent: null } }
+        await waitForDom(env, () => convMeter.getAttribute('aria-label') === 'Waiting for processing resources')
+        assert.equal(convMeter.hasAttribute('value'), false)
+        assert.doesNotMatch(convMeter.parentElement.textContent, /remaining|KB\/s|MB\/s/)
+        assert.match(convMeter.parentElement.textContent, /Download finished/)
+        processingSnapshot = { ...processingSnapshot, sequence: 4,
+          processing: { stage: 'converting_video', percent: 65 } }
+        await waitForDom(env, () => convMeter.value === 65)
 
         const textSnapshotBefore = container.textContent
         assert.match(textSnapshotBefore, /26\.7%/)
@@ -365,7 +374,7 @@ async function runUiAndAppearanceVerification() {
   }
 }
 
-export async function createManagedEnv(workspace, { verifyPartial } = {}) {
+export async function createManagedEnv(workspace, { verifyPartial, availableThreads } = {}) {
   await mkdir(workspace, { recursive: true })
   const storage = join(workspace, 'isolated.sqlite')
   const sequelize = new Sequelize({ dialect: 'sqlite', storage, logging: false })
@@ -408,6 +417,10 @@ export async function createManagedEnv(workspace, { verifyPartial } = {}) {
     "execFile[Symbol.for('nodejs.util.promisify.custom')]=(...args)=>r.probe(...args)"
   const hooks = registerHooks({
     resolve(id, ctx, next) {
+      if (Number.isSafeInteger(availableThreads) && availableThreads > 0 && id === 'node:os' &&
+          ctx.parentURL?.endsWith('/downloadService.js')) {
+        return { url: 'data:text/javascript,export const availableParallelism=()=>'+availableThreads, shortCircuit: true }
+      }
       const overrideVerification = verifyPartial && id === './downloadCleanupService.js' &&
         ctx.parentURL?.endsWith('/downloadService.js')
       if (overrideVerification) {
