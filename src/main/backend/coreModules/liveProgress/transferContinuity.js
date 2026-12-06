@@ -86,12 +86,42 @@ function encode(data, job) {
 
 // Selection and local ownership are distinct from a remote resource validator.
 // This format carries no assertion that a server will honor continuation.
-export function captureTransferCheckpoint(job, execution, snapshot) {
+export function captureTransferCheckpoint(job, execution, snapshot, verification) {
   const streams = execution?.transfer?.streams
   if (!streams?.length || streams.some((s) => s.identityAmbiguous)) return null
   const prior = snapshot.inconclusive && snapshot.total == null ? readTransferCheckpoint(job) : null
-  if (prior?.verified && prior.complete && prior.bytes === snapshot.bytes &&
-      checkRetainedSelection(job, execution) !== 'changed') return job.transfer_checkpoint
+  if (prior?.verified && prior.complete && prior.bytes === job.downloaded_bytes &&
+      checkRetainedSelection(job, execution) !== 'changed') {
+    if (prior.bytes === snapshot.bytes) return job.transfer_checkpoint
+    if (verification?.isResumable && verification.reconciledBytes === snapshot.bytes &&
+        snapshot.bytes > prior.bytes && snapshot.bytes <= sizeOf(prior)) {
+      const offsets = prior.streams.map(() => 0)
+      let associated = true
+      for (const file of verification.files) {
+        const index = matchingRole(file.path, prior.streams, job.id)
+        if (!file.owned || index < 0 || offsets[index] || !positive(file.size)) {
+          associated = false
+          break
+        }
+        offsets[index] = file.size
+      }
+      // Independently observed absolute counters must agree with the owned files
+      // for advancing roles. This supports a retained denominator, not a live
+      // total or an assertion of remote byte-resource continuity.
+      if (associated && offsets.reduce((sum, value) => sum + value, 0) === snapshot.bytes &&
+          prior.streams.every((stream, i) => {
+            const offset = offsets[i]
+            const observed = snapshot.streams?.[i]?.observedBytes
+            return stream.retained !== null && offset >= stream.retained && offset <= stream.size &&
+              (offset === stream.retained || offset === observed)
+          })) return job.transfer_checkpoint
+    }
+    // Keep the prior verified record available during an inconclusive attempt.
+    // Its byte count will not match the live row and cannot project as verified.
+    if (!verification && snapshot.bytes > prior.bytes && snapshot.bytes <= sizeOf(prior)) {
+      return job.transfer_checkpoint
+    }
+  }
   const selected = streams.map(({ id, role, delivery, size }, index) => {
     const live = snapshot.streams?.[index]
     const value = live && (id == null || live.id === id) && live.bytes !== null ? live : size
@@ -149,6 +179,10 @@ export function matchesEarlyTransferFiles(job, path, ownedFiles, totalBytes) {
     sum += file.size
   }
   return sum === totalBytes
+}
+
+export function getTransferFileRole(checkpoint, file) {
+  return checkpoint.streams[matchingRole(file, checkpoint.streams, checkpoint.job)]?.role ?? null
 }
 
 export function hasChangedTransferDestination(job, path) {

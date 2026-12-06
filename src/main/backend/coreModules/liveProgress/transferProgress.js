@@ -180,8 +180,9 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
     setStage,
     checkpoint,
     hasInconclusiveSize: () => !sawNativeSize && !missingIdentity && !identityConflict,
-    streamSizes: () => records.map(({ id, total, exact }) => ({
-      id, bytes: total ?? null, confidence: total == null ? 'unknown' : exact ? 'exact' : 'estimated'
+    streamSizes: () => records.map(({ id, total, exact, seen, bytes }) => ({
+      id, bytes: total ?? null, confidence: total == null ? 'unknown' : exact ? 'exact' : 'estimated',
+      observedBytes: seen ? bytes : null
     })),
     firstBytesAt: () => firstBytesAt,
     lastBytesAt: () => lastBytesAt,

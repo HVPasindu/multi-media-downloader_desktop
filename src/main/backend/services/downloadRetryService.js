@@ -152,6 +152,8 @@ export async function retryDownloadJob(originalJobId, options = {}) {
           status: 'queued',
           progress: localEditingWork ? 99 : 0,
           downloaded_bytes: localEditingWork ? originalJob.downloaded_bytes : 0,
+          total_bytes: localEditingWork ? originalJob.total_bytes : null,
+          total_bytes_is_estimate: localEditingWork && originalJob.total_bytes_is_estimate,
           transfer_checkpoint: localEditingWork ? originalJob.transfer_checkpoint : null,
           error_message: null
         },

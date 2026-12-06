@@ -45,7 +45,9 @@ import {
 } from '../src/main/backend/services/downloadCleanupService.js'
 
 const execFileAsync = promisify(execFile)
-const root = resolve('dist-store', 'STEP_0520_1_R4_PHASE_C3_2_RECOVERY_RELIABILITY_TEST_WORKSPACE')
+const scope = process.env.APPLAN2_C3_WORKSPACE || 'STEP_0520_1_R4_PHASE_C3_2_RECOVERY_RELIABILITY_TEST_WORKSPACE'
+assert.match(scope, /^STEP_0520_1_R4_PHASE_C3_[23]_[A-Z_]+_TEST_WORKSPACE$/)
+const root = resolve('dist-store', scope)
 const fixture = join(root, 'media', 'compatible-avc [job-26].mp4')
 const tools = Object.fromEntries(
   ['yt-dlp', 'node', 'ffmpeg', 'ffprobe'].map((tool) => [
@@ -319,6 +321,35 @@ async function runUiAndAppearanceVerification() {
     }
     assert.deepEqual(viewResults[0].meters, viewResults[1].meters)
     assert.equal(viewResults[1].ambiguousRowRendered, true)
+    const advancedPause = {
+      ...repeatedPausedMp3,
+      downloaded_bytes: 4500,
+      retainedTransfer: { bytes: 4500, total: 15000, confidence: 'exact' }
+    }
+    for (const [label, Page] of [
+      ['Recent Downloads', DownloaderPage],
+      ['Downloads Manager', DownloadsPage]
+    ]) {
+      env.window.api = createMockWindowApi({
+        jobs: [advancedPause, ambiguousPaused, earlyOffline, restoringQueued, finalizingEditing, activeSplit]
+      }).api
+      const { root: reactRoot, container } = await renderStrict(
+        env, env.React.createElement(MemoryRouter, null, env.React.createElement(Page))
+      )
+      try {
+        await waitForDom(env, () => /4\.9 KB downloaded/.test(container.textContent))
+        assert.match(container.textContent, /30%/)
+        const unknown = [...container.querySelectorAll('progress')].find((meter) =>
+          /4\.9 KB downloaded/.test(meter.parentElement.textContent))
+        assert.ok(unknown)
+        assert.equal(unknown.hasAttribute('value'), false)
+        assert.doesNotMatch(unknown.parentElement.textContent, /remaining/)
+        if (label === 'Recent Downloads') assert.doesNotMatch(container.textContent, /Split Video\+Audio/)
+      } finally {
+        await unmountStrict(env, reactRoot)
+        env.clearTrackedTimers()
+      }
+    }
     console.log(JSON.stringify({ stage: 'c32_ui_appearance', viewResults }))
     void test
   } finally {
@@ -1199,11 +1230,12 @@ if (mode === '--ui') {
                 '\n'
             )
 
-          if (modeBehavior === 'pause4k') {
-            await writeFile(join(tempDir, `mg ${marker[0]}.m4a.part`), Buffer.alloc(4000), {
+          if (modeBehavior === 'pause4k' || modeBehavior === 'editingPause4k') {
+            const editing = modeBehavior === 'editingPause4k'
+            await writeFile(join(tempDir, `mg ${marker[0]}.${editing ? 'fv.mp4' : 'm4a'}.part`), Buffer.alloc(4000), {
               flag: 'wx'
             })
-            emitProg('251', 4000, 15000)
+            emitProg(editing ? 'v' : '251', 4000, editing ? 30000 : 15000)
             env.runtime.ready.resolve()
             return
           }
@@ -1463,7 +1495,7 @@ if (mode === '--ui') {
         quality: '360p',
         videoDownloadMode: 'editing'
       })
-      modeBehavior = 'pause4k'
+      modeBehavior = 'editingPause4k'
       env.runtime.ready = Promise.withResolvers()
       const editP1 = env.service.executeDownloadJob(editJob.id).catch((e) => e)
       await env.runtime.ready.promise

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { copyFile, mkdir, realpath, stat, writeFile } from 'node:fs/promises'
+import { appendFile, copyFile, mkdir, realpath, stat, writeFile } from 'node:fs/promises'
 import { registerHooks } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -17,8 +17,9 @@ import { captureTransferCheckpoint, readTransferCheckpoint } from '../src/main/b
 
 const [session, action, batch = 'initial'] = process.argv.slice(2)
 assert.ok(['online', 'offline'].includes(session) && ['seed', 'restore'].includes(action))
-assert.ok(/^(initial|matrix\d+|edge\d+)$/.test(batch))
-const edge = batch.startsWith('edge')
+assert.ok(/^(initial|matrix\d+|edge\d+|advance\d+)$/.test(batch))
+const advancing = batch.startsWith('advance')
+const edge = advancing || batch.startsWith('edge')
 const fullMatrix = batch.startsWith('matrix')
 const root = resolve('dist-store', process.env.APPLAN2_C3_WORKSPACE || 'STEP_0520_1_R4_PHASE_C3_1_DURABLE_RECOVERY_TEST_WORKSPACE')
 assert.equal(dirname(root), resolve('dist-store'))
@@ -97,12 +98,16 @@ analyzer.setAnalyzerForTesting(async (input) => {
     vcodec: 'none', acodec: 'mp4a.40.2', filesize: 15000 })
   return analyzer.parseMediaMetadata({ id: 'fixture', title: 'Owned synthetic', duration: 1, formats }, provider, input)
 })
-cleanup.setCleanupHandlerForTesting(() => ({ success: true })) // Retain all owned fixtures.
+let cleanupIntents = 0
+cleanup.setCleanupHandlerForTesting(() => {
+  cleanupIntents++
+  return { success: true }
+}) // Retain all owned fixtures.
 network.setConnectivityCheckerForTesting(async () => false)
 
-async function interruptAcquisition(jobId, kind, fresh, quiet = false) {
+async function interruptAcquisition(jobId, kind, fresh, quiet = false, additions = []) {
   const reached = Promise.withResolvers()
-  runtime.interrupt = { kind, fresh, reached, quiet }
+  runtime.interrupt = { kind, fresh, reached, quiet, additions }
   const run = service.executeDownloadJob(jobId).catch(err => {
     reached.reject(runtime.failure ?? err)
     return err
@@ -151,6 +156,44 @@ async function seed() {
           ? edge ? ({ youtube: 128, facebook: 192, instagram: 320, tiktok: 128, twitter: 320 })[platform] : 192 : null,
         videoDownloadMode: outputFormat === 'mp4' ? mode : null })
       const planned = await service.prepareDownloadJobExecution(job.id)
+      if (advancing) {
+        const project = async (id) => (await DownloadJob.findByPk(id)).toJSON()
+        const resume = async () => assert.equal((await queue.resumeDownloadJob(job.id, {
+          isOnline: true, enqueue: () => {}
+        })).outcome, 'resumed')
+        const total = outputFormat === 'mp3' ? 15000 : 45000
+        await interruptAcquisition(job.id, 'pause', true)
+        assert.deepEqual((await project(job.id)).retainedTransfer, { bytes: 4000, total, confidence: 'exact' })
+        for (const [additions, bytes] of [[[1, 499], 4500], [[501], 5001]]) {
+          await resume()
+          await interruptAcquisition(job.id, 'pause', false, false, additions)
+          assert.deepEqual((await project(job.id)).retainedTransfer, { bytes, total, confidence: 'exact' })
+          assert.deepEqual(service.listActiveDownloadProgress(), [])
+        }
+        await resume()
+        await interruptAcquisition(job.id, 'disconnect', false, true)
+        const waiting = await project(job.id)
+        assert.equal(waiting.status, 'interrupted')
+        assert.deepEqual(waiting.retainedTransfer, { bytes: 5001, total, confidence: 'exact' })
+
+        const extra = { media_id: media.id, output_format: outputFormat, quality: job.quality,
+          video_download_mode: job.video_download_mode, audio_bitrate_kbps: job.audio_bitrate_kbps,
+          status: 'queued' }
+        const paused = await DownloadJob.create(extra)
+        await interruptAcquisition(paused.id, 'pause', true)
+        const unqualified = await DownloadJob.create(extra)
+        const before = cleanupIntents
+        await interruptAcquisition(unqualified.id, 'unqualified', true)
+        const suffix = outputFormat === 'mp3' ? 'm4a' : fixtureShape(platform).combined ? 'mp4' : 'fv.mp4'
+        const partial = cleanup.getJobTemporaryWorkspacePath(unqualified.id, workspace)
+        for (const label of ['candidate-one', 'candidate-two']) {
+          assert.equal((await stat(join(partial, `${label} [job-${unqualified.id}].${suffix}.part`))).size, 4000)
+        }
+        assert.equal(cleanupIntents, before)
+        assert.equal((await project(unqualified.id)).status, 'interrupted')
+        assert.equal((await project(unqualified.id)).retainedTransfer, undefined)
+        continue
+      }
       if (edge) {
         await interruptAcquisition(job.id, 'pause', true)
         const saved = (await DownloadJob.findByPk(job.id)).toJSON().retainedTransfer
@@ -221,7 +264,7 @@ async function seed() {
       await writeFile(partial, Buffer.alloc(bytes), { flag: 'wx' })
     }
   }
-  assert.equal(await DownloadJob.count(), fullMatrix || edge ? 34 : 19)
+  assert.equal(await DownloadJob.count(), advancing ? 49 : fullMatrix || edge ? 34 : 19)
   if (fullMatrix) console.log(JSON.stringify({ session, providerModes: 15, checkpointBytes }))
   // Exercise the authorized rollback on a separate in-memory schema only.
   const rollback = new Sequelize({ dialect: 'sqlite', storage: ':memory:', logging: false })
@@ -259,22 +302,38 @@ runtime.spawn = (_helper, args) => {
           '[download] 10% APPLAN2_FORMAT:' + JSON.stringify(id) + ' APPLAN2_PROGRESS:' +
           JSON.stringify({ status, filename: file + '.' + id, downloaded_bytes: size, total_bytes: total }) + '\n')
         if (runtime.interrupt) {
-          const { fresh, kind, reached, quiet } = runtime.interrupt
-          const part = join(args[args.indexOf('-P') + 1], `held ${marker[0]}.${audio ? 'm4a' : combined ? 'mp4' : 'fv.mp4'}.part`)
+          const { fresh, kind, reached, quiet, additions } = runtime.interrupt
+          const partialDir = advancing ? cleanup.getJobTemporaryWorkspacePath(jobId, workspace) : args[args.indexOf('-P') + 1]
+          if (kind === 'unqualified') {
+            const suffix = audio ? 'm4a' : combined ? 'mp4' : 'fv.mp4'
+            for (const label of ['candidate-one', 'candidate-two']) {
+              await writeFile(join(partialDir, `${label} ${marker[0]}.${suffix}.part`), Buffer.alloc(4000), { flag: 'wx' })
+            }
+            reached.resolve()
+            running.emit('error', Object.assign(Error('Fixture lost connection'), { code: 'ENETUNREACH' }))
+            return
+          }
+          const part = join(partialDir, `held ${marker[0]}.${audio ? 'm4a' : combined ? 'mp4' : 'fv.mp4'}.part`)
           if (fresh) await writeFile(part, Buffer.alloc(4000), { flag: 'wx' })
-          assert.equal((await stat(part)).size, 4000)
-          if (!quiet) progress(audio ? 'a' : 'v', 4000, firstTotal)
+          let count = (await stat(part)).size
+          if (!advancing || fresh) assert.equal(count, 4000)
+          for (const added of additions) {
+            await appendFile(part, Buffer.alloc(added))
+            count += added
+            progress(audio ? 'a' : 'v', count)
+          }
+          if (!quiet && !additions.length) progress(audio ? 'a' : 'v', count, firstTotal)
           reached.resolve()
           if (kind === 'disconnect') running.emit('error', Object.assign(Error('Fixture lost connection'), { code: 'ENETUNREACH' }))
           return
         }
         const before = getLive()
-        assert.equal(before.bytes, 4000)
+        assert.equal(before.bytes, advancing ? 5001 : 4000)
         assert.equal(before.speed, null)
         if (!audio) assert.equal(before.total, 45000)
-        progress(audio ? 'a' : 'v', 5000, firstTotal)
+        progress(audio ? 'a' : 'v', advancing ? 6000 : 5000, firstTotal)
         await delay(275)
-        progress(audio ? 'a' : 'v', 6000, firstTotal)
+        progress(audio ? 'a' : 'v', advancing ? 7000 : 6000, firstTotal)
         const moving = getLive()
         assert.ok(moving.speed > 0 && moving.eta > 0)
         assert.equal(moving.total, audio ? 15000 : 45000)
@@ -310,14 +369,15 @@ async function restore() {
   const startupMs = performance.now() - mark
   let reconnectMs = null
   assert.equal(calls.length, 0)
-  const waiting = await DownloadJob.findAll({ where: { status: session === 'online' ? 'queued' : 'interrupted' }, include: 'media' })
+  const restored = await DownloadJob.findAll({ where: { status: session === 'online' ? 'queued' : 'interrupted' }, include: 'media' })
+  const waiting = advancing ? restored.filter((job) => job.downloaded_bytes > 0) : restored
   assert.equal(waiting.length, 15)
   for (const job of waiting) {
     const view = job.toJSON()
     assert.equal(Object.hasOwn(view, 'transfer_checkpoint'), false)
-    const total = view.output_format === 'mp3' ? edge ? null : 15000 : 45000
-    assert.deepEqual(view.retainedTransfer, { bytes: 4000, total,
-      confidence: total === null ? 'unknown' : edge && view.media.platform === 'facebook' ? 'estimated' : 'exact' })
+    const total = view.output_format === 'mp3' ? edge && !advancing ? null : 15000 : 45000
+    assert.deepEqual(view.retainedTransfer, { bytes: advancing ? 5001 : 4000, total,
+      confidence: total === null ? 'unknown' : edge && !advancing && view.media.platform === 'facebook' ? 'estimated' : 'exact' })
   }
   if (session === 'offline') {
     assert.deepEqual(queued, [])
@@ -327,6 +387,19 @@ async function restore() {
     assert.equal(recovered.resumedCount, 15)
   }
   assert.equal(queued.length, 15)
+  if (advancing) {
+    const failed = (await DownloadJob.findAll({ where: { status: 'failed' }, include: 'media' }))
+      .filter((job) => job.error_message?.includes('Existing partial files were preserved'))
+    assert.equal(failed.length, 15)
+    assert.equal(cleanupIntents, 0)
+    for (const { id, output_format, media } of failed) {
+      const path = cleanup.getJobTemporaryWorkspacePath(id, workspace)
+      const suffix = output_format === 'mp3' ? 'm4a' : fixtureShape(media.platform).combined ? 'mp4' : 'fv.mp4'
+      for (const label of ['candidate-one', 'candidate-two']) {
+        assert.equal((await stat(join(path, `${label} [job-${id}].${suffix}.part`))).size, 4000)
+      }
+    }
+  }
   assert.deepEqual(queued, [...new Set(queued)].sort((a, b) => a - b))
   assert.equal((await DownloadJob.findByPk(2)).status, 'paused')
   assert.equal((await DownloadJob.findByPk(1)).status, 'completed')

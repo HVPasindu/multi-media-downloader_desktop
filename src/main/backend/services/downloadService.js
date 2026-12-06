@@ -19,8 +19,8 @@ import {
 import {
   prepareJobTemporaryWorkspace,
   cleanupJobTemporaryFiles,
-  verifyJobPartialDownload,
-  isPartialDownloadResumable
+  getPartialRecoveryDisposition,
+  verifyJobPartialDownload
 } from './downloadCleanupService.js'
 import {
   validateDownloadFolder,
@@ -55,7 +55,8 @@ import { createTransferProgress, readProgressFormatId, isByteCount } from '../co
 import { createLineReader } from '../coreModules/liveProgress/lineReader.js'
 import { createProgressCheckpoint } from '../coreModules/liveProgress/progressCheckpoint.js'
 import {
-  captureTransferCheckpoint, checkRetainedSelection, getRetainedTransfer, readTransferCheckpoint, reconcileTransferCheckpoint
+  captureTransferCheckpoint, checkRetainedSelection, getRetainedTransfer, readTransferCheckpoint,
+  reconcileTransferCheckpoint, withholdTransferCheckpoint
 } from '../coreModules/liveProgress/transferContinuity.js'
 import {
   convertEditingSource,
@@ -1993,7 +1994,7 @@ async function executeDownloadJobAttempt(jobId, options) {
     const current = live.checkpoint()
     const raw = selectedForTransfer ? captureTransferCheckpoint(claimedJob, execution, {
       ...current, bytes, inconclusive: live.hasInconclusiveSize(), streams: live.streamSizes()
-    }) : claimedJob.transfer_checkpoint
+    }, partial) : claimedJob.transfer_checkpoint
     const job = { id: jobId, media_id: claimedJob.media_id, output_format: claimedJob.output_format,
       video_download_mode: claimedJob.video_download_mode, quality: claimedJob.quality,
       audio_bitrate_kbps: claimedJob.audio_bitrate_kbps, transfer_checkpoint: raw }
@@ -2002,6 +2003,22 @@ async function executeDownloadJobAttempt(jobId, options) {
     const total = verified?.complete ? verified.streams.reduce((n, s) => n + s.size, 0) : null
     return { downloaded_bytes: bytes, total_bytes: total, transfer_checkpoint,
       total_bytes_is_estimate: total !== null && verified.streams.some((s) => s.confidence === 'estimated') }
+  }
+
+  const inspectRetainedAtBoundary = async () => {
+    const { DownloadJob, AppSetting } = getDatabase().models
+    const downloadPath = execution?.downloadPath || await resolveValidatedDownloadPath(AppSetting)
+    const latestJob = (await DownloadJob.findByPk(jobId)) || claimedJob
+    const savedBytes = Math.max(latestJob.downloaded_bytes || 0, latestObservedBytes || 0)
+    const partial = downloadPath && await verifyJobPartialDownload(jobId, downloadPath, {
+      transferJob: latestJob, savedDownloadedBytes: savedBytes, savedProgress: latestJob.progress
+    }).catch(() => null)
+    const disposition = getPartialRecoveryDisposition(partial)
+    const reconciledBytes = disposition === 'reusable' ? partial.reconciledBytes : 0
+    const fields = retainedFields(reconciledBytes, partial, downloadPath)
+    if (disposition !== 'reusable') fields.progress = 0
+    if (disposition === 'preserve') fields.transfer_checkpoint = withholdTransferCheckpoint(latestJob)
+    return { disposition, reconciledBytes, fields }
   }
 
   let executionErrorPersisted = false
@@ -2127,17 +2144,15 @@ async function executeDownloadJobAttempt(jobId, options) {
         throw error
       }
 
-      // Clean up any partially created temporary workspace if non-transient preparation failed
-      try {
-        const fallbackPath =
-          execution?.downloadPath ||
-          (await resolveValidatedDownloadPath(getDatabase().models.AppSetting))
-
-        if (fallbackPath) {
-          await cleanupJobTemporaryFiles(jobId, fallbackPath)
+      // A failed preparation can dispose of fresh scratch space only.
+      if (!readTransferCheckpoint(claimedJob) && !claimedJob.downloaded_bytes && !claimedJob.progress) {
+        try {
+          const fallbackPath = execution?.downloadPath ||
+            (await resolveValidatedDownloadPath(getDatabase().models.AppSetting))
+          if (fallbackPath) await cleanupJobTemporaryFiles(jobId, fallbackPath)
+        } catch {
+          // Ignore fallback cleanup errors during preparation failure.
         }
-      } catch {
-        // Ignore fallback cleanup errors during preparation failure
       }
 
       // Re-check cancellation or pause after async path resolution and cleanup waits
@@ -2657,6 +2672,12 @@ async function executeDownloadJobAttempt(jobId, options) {
     acceptingNativeProgress = false
     // Complete any pending progress database writes
     await flushProgress()
+    if (isTransientNetworkError(error)) {
+      const entry = activeDownloadProcesses.get(jobId)
+      if (entry?.cancelRequested) error = new DownloadCancelledError()
+      else if (entry?.pauseRequested) error = new DownloadPausedError()
+      else if (entry?.shutdownRequested) error = new DownloadInterruptedError()
+    }
 
     // Step 04.38 - Remove invalid orphan output file if verification failed
     if (verificationFailed && finalFilePath && execution?.downloadPath) {
@@ -2681,73 +2702,13 @@ async function executeDownloadJobAttempt(jobId, options) {
         }
 
         const DownloadJob = getDatabase().models.DownloadJob
-        const cleanPath =
-          execution?.downloadPath ||
-          (await resolveValidatedDownloadPath(getDatabase().models.AppSetting))
-
-        const latestJob = (await DownloadJob.findByPk(jobId)) || claimedJob
-        const currentBytes = Math.max(latestJob.downloaded_bytes || 0, latestObservedBytes || 0)
-        const currentProgress = latestJob.progress || 0
-
-        let hasValidPartial = false
-        let partialResult
-        let reconciledBytes = currentBytes
-        let partialInspectionError = null
-
-        if (cleanPath && (currentProgress > 0 || currentBytes > 0 || readTransferCheckpoint(latestJob))) {
-          try {
-            partialResult = await verifyJobPartialDownload(jobId, cleanPath, {
-              transferJob: latestJob,
-              savedDownloadedBytes: currentBytes,
-              savedProgress: currentProgress
-            })
-            hasValidPartial = isPartialDownloadResumable(partialResult)
-            if (hasValidPartial && partialResult.reconciledBytes > 0) {
-              reconciledBytes = partialResult.reconciledBytes
-            }
-          } catch (partErr) {
-            hasValidPartial = false
-            partialInspectionError = partErr
-          }
-        } else if (currentProgress === 0 && currentBytes === 0) {
-          // Special case: If the download is at 0% and has no partial bytes, allow valid paused checkpoint at 0%
-          hasValidPartial = true
-          reconciledBytes = 0
-        }
-
+        const { disposition, reconciledBytes, fields } = await inspectRetainedAtBoundary()
         const currentEntry = activeDownloadProcesses.get(jobId)
-
-        if (!hasValidPartial && (currentProgress > 0 || currentBytes > 0)) {
-          console.warn(
-            `[download] Pause validation failed for job ${jobId}: partial checkpoint is missing or invalid.`
-          )
-          await DownloadJob.update(
-            {
-              status: 'failed',
-              error_message:
-                'Download pause failed: partial download checkpoint is missing or invalid'
-            },
-            {
-              where: { id: jobId }
-            }
-          )
-          if (currentEntry && typeof currentEntry.markPausePersisted === 'function') {
-            currentEntry.markPausePersisted(
-              false,
-              partialInspectionError || new Error('Invalid partial file')
-            )
-          }
-          throw new DownloadError(
-            DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED,
-            'Partial download verification failed during pause'
-          )
-        }
-
         const updatePayload = {
           status: 'paused',
-          error_message: null
+          error_message: disposition === 'preserve' ? 'Retained transfer data could not be verified. Existing partial files were preserved.' : null,
+          ...fields
         }
-        Object.assign(updatePayload, retainedFields(reconciledBytes, partialResult, cleanPath))
         const [updated] = await DownloadJob.update(updatePayload, {
           where: {
             id: jobId, status: 'downloading'
@@ -2778,11 +2739,15 @@ async function executeDownloadJobAttempt(jobId, options) {
     if (error instanceof DownloadInterruptedError) {
       try {
         await startupEntry.flushForShutdown()
+        // Local processing retains the verified source for the existing Editing recovery path.
+        const transferFields = selectedForTransfer && activeDownloadProcesses.get(jobId)?.phase !== 'finalizing'
+          ? (await inspectRetainedAtBoundary()).fields : {}
         const DownloadJob = getDatabase().models.DownloadJob
         await DownloadJob.update(
           {
             status: 'queued',
-            error_message: null
+            error_message: null,
+            ...transferFields
           },
           {
             where: {
@@ -2817,64 +2782,11 @@ async function executeDownloadJobAttempt(jobId, options) {
         }
 
         const DownloadJob = getDatabase().models.DownloadJob
-        const cleanPath =
-          execution?.downloadPath ||
-          (await resolveValidatedDownloadPath(getDatabase().models.AppSetting))
-
-        const latestJob = (await DownloadJob.findByPk(jobId)) || claimedJob
-        const currentBytes = Math.max(latestJob.downloaded_bytes || 0, latestObservedBytes || 0)
-        const currentProgress = latestJob.progress || 0
-
-        let hasValidPartial = false
-        let reconciledBytes = 0
-        let partialResult
-        try {
-          partialResult = await verifyJobPartialDownload(jobId, cleanPath, {
-            transferJob: latestJob,
-            savedDownloadedBytes: currentBytes,
-            savedProgress: currentProgress
-          })
-          hasValidPartial = isPartialDownloadResumable(partialResult)
-          if (hasValidPartial) {
-            reconciledBytes = partialResult.reconciledBytes
-          }
-        } catch {
-          hasValidPartial = false
-        }
-
+        const { fields } = await inspectRetainedAtBoundary()
         const updatePayload = {
           status: 'interrupted',
-          error_message: 'Internet connection was lost. Waiting for network connection to resume...'
-        }
-
-        if (hasValidPartial) {
-          Object.assign(updatePayload, retainedFields(reconciledBytes, partialResult, cleanPath))
-        } else {
-          let cleanupFailed = false
-          let cleanupErrorMsg = null
-          if (!cleanPath) {
-            cleanupFailed = true
-            cleanupErrorMsg = 'Unable to resolve valid download folder path'
-          } else {
-            try {
-              const cleanResult = await cleanupJobTemporaryFiles(jobId, cleanPath)
-              if (cleanResult && cleanResult.success === false) {
-                cleanupFailed = true
-                cleanupErrorMsg = cleanResult.error || 'Failed to cleanup temporary files'
-              }
-            } catch (cleanErr) {
-              cleanupFailed = true
-              cleanupErrorMsg = cleanErr.message
-            }
-          }
-
-          if (cleanupFailed) {
-            updatePayload.status = 'failed'
-            updatePayload.error_message = `Network interruption cleanup failed: ${cleanupErrorMsg}`
-          } else {
-            updatePayload.progress = 0
-            Object.assign(updatePayload, retainedFields(0))
-          }
+          error_message: 'Internet connection was lost. Waiting for network connection to resume...',
+          ...fields
         }
 
         const [interruptedUpdatedCount] = await DownloadJob.update(updatePayload, {

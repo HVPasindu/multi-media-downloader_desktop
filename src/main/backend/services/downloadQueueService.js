@@ -14,7 +14,7 @@ import { resolveValidatedDownloadPath } from './downloadPathService.js'
 import {
   verifyJobPartialDownload,
   cleanupJobTemporaryFiles,
-  isPartialDownloadResumable
+  getPartialRecoveryDisposition
 } from './downloadCleanupService.js'
 import { withJobOperationLock } from './downloadJobOperationLock.js'
 import { canResumeEditingLocally } from './videoCompatibility/editingMedia.js'
@@ -744,7 +744,7 @@ export async function resumeDownloadJob(jobId, options = {}) {
         ? options.isOnline
         : await checkNetworkConnectivity({ timeoutMs: 2500 }))
 
-    // Validate saved partial checkpoint if job has progress (Fix 04)
+    // Even a zero-byte hold can have unqualified local data from an early interruption.
     let reconciledBytes = job.downloaded_bytes || 0
     let transfer_checkpoint
     let downloadPath = null
@@ -755,7 +755,7 @@ export async function resumeDownloadJob(jobId, options = {}) {
     }
 
     const savedBytes = Math.max(job.downloaded_bytes || 0, readTransferCheckpoint(job)?.bytes ?? 0)
-    if (!localEditingWork && (savedBytes > 0 || job.progress > 0)) {
+    if (!localEditingWork) {
       if (!downloadPath || hasChangedTransferDestination(job, downloadPath)) {
         return {
           outcome: 'checkpoint_invalid',
@@ -764,23 +764,22 @@ export async function resumeDownloadJob(jobId, options = {}) {
         }
       }
 
-      let isResumable = false
+      let partialResult
       try {
-        const partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
+        partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
           transferJob: job,
           savedDownloadedBytes: savedBytes,
           savedProgress: job.progress
         })
-        isResumable = isPartialDownloadResumable(partialResult)
-        if (isResumable && partialResult.reconciledBytes > 0) {
-          reconciledBytes = partialResult.reconciledBytes
-          transfer_checkpoint = reconcileTransferCheckpoint(job, downloadPath, partialResult)
-        }
       } catch {
-        isResumable = false
+        // An unavailable inspection cannot authorize reuse.
       }
 
-      if (!isResumable) {
+      const disposition = getPartialRecoveryDisposition(partialResult)
+      if (disposition === 'reusable') {
+        reconciledBytes = partialResult.reconciledBytes
+        transfer_checkpoint = reconcileTransferCheckpoint(job, downloadPath, partialResult)
+      } else if (disposition !== 'missing' || savedBytes > 0 || job.progress > 0) {
         console.warn(
           `[queue] Resume rejected for job ${jobId}: partial checkpoint is missing or invalid`
         )

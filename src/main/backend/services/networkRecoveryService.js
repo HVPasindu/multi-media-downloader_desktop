@@ -3,12 +3,12 @@ import { getDatabase } from '../config/database.js'
 import { resolveValidatedDownloadPath } from './downloadPathService.js'
 import {
   verifyJobPartialDownload,
-  cleanupJobTemporaryFiles,
+  getPartialRecoveryDisposition,
   isPartialDownloadResumable
 } from './downloadCleanupService.js'
 import { enqueueDownloadJob, getQueueStatus } from './downloadQueueService.js'
 import { withJobOperationLock } from './downloadJobOperationLock.js'
-import { hasChangedTransferDestination, readTransferCheckpoint, reconcileTransferCheckpoint } from '../coreModules/liveProgress/transferContinuity.js'
+import { hasChangedTransferDestination, readTransferCheckpoint, reconcileTransferCheckpoint, withholdTransferCheckpoint } from '../coreModules/liveProgress/transferContinuity.js'
 
 let monitoringTimer = null
 let isMonitoring = false
@@ -302,43 +302,13 @@ export async function resumeInterruptedNetworkJobs(options = {}) {
             `[network-recovery] Job ${job.id} restored to 'queued' (progress: ${currentJob.progress}%, bytes: ${reconciledBytes})`
           )
         } else {
-          if (readTransferCheckpoint(recheckAfterVerify)?.bytes > 0 ||
-              (partialResult?.isValid && !(currentJob.downloaded_bytes > 0) && !(currentJob.progress > 0))) {
-            await DownloadJob.update({ status: 'failed', error_message: 'Retained transfer data could not be verified. Existing partial files were preserved.' },
-              { where: { id: job.id, status: 'interrupted' } })
+          if (getPartialRecoveryDisposition(partialResult) === 'preserve') {
+            await DownloadJob.update({
+              status: 'failed', error_message: 'Retained transfer data could not be verified. Existing partial files were preserved.',
+              progress: 0, downloaded_bytes: 0, total_bytes: null, total_bytes_is_estimate: false,
+              transfer_checkpoint: withholdTransferCheckpoint(recheckAfterVerify)
+            }, { where: { id: job.id, status: 'interrupted' } })
             clearJobRetryState(job.id)
-            return
-          }
-          // Unverified partial file: safely clean any corrupted artifacts and restart from 0 with SAME Job ID
-          let cleanupFailed = false
-          let cleanupErrorMsg = null
-          try {
-            const cleanResult = await cleanupJobTemporaryFiles(job.id, downloadPath)
-            if (!cleanResult || cleanResult.success !== true) {
-              cleanupFailed = true
-              cleanupErrorMsg = cleanResult?.error || 'Failed to cleanup temporary files'
-            }
-          } catch (cleanErr) {
-            cleanupFailed = true
-            cleanupErrorMsg = cleanErr.message
-          }
-
-          if (cleanupFailed) {
-            await DownloadJob.update(
-              {
-                status: 'failed',
-                error_message: `Network recovery cleanup failed: ${cleanupErrorMsg}`
-              },
-              {
-                where: {
-                  id: job.id,
-                  status: 'interrupted'
-                }
-              }
-            )
-            console.warn(
-              `[network-recovery] Job ${job.id} cleanup failed: ${cleanupErrorMsg}. Marked as failed.`
-            )
             return
           }
 
@@ -611,37 +581,13 @@ export async function resumeSingleInterruptedJob(jobId) {
       if (!recheck || recheck.status !== 'interrupted') {
         return false
       }
-      if (readTransferCheckpoint(recheck)?.bytes > 0 ||
-          (partialResult?.isValid && !(job.downloaded_bytes > 0) && !(job.progress > 0))) {
-        await DownloadJob.update({ status: 'failed', error_message: 'Retained transfer data could not be verified. Existing partial files were preserved.' },
-          { where: { id: jobId, status: 'interrupted' } })
+      if (getPartialRecoveryDisposition(partialResult) === 'preserve') {
+        await DownloadJob.update({
+          status: 'failed', error_message: 'Retained transfer data could not be verified. Existing partial files were preserved.',
+          progress: 0, downloaded_bytes: 0, total_bytes: null, total_bytes_is_estimate: false,
+          transfer_checkpoint: withholdTransferCheckpoint(recheck)
+        }, { where: { id: jobId, status: 'interrupted' } })
         clearJobRetryState(jobId)
-        return false
-      }
-
-      let cleanupFailed = false
-      let cleanupErrorMsg = null
-      try {
-        const cleanResult = await cleanupJobTemporaryFiles(jobId, downloadPath)
-        if (!cleanResult || cleanResult.success !== true) {
-          cleanupFailed = true
-          cleanupErrorMsg = cleanResult?.error || 'Failed to cleanup temporary files'
-        }
-      } catch (cleanErr) {
-        cleanupFailed = true
-        cleanupErrorMsg = cleanErr.message
-      }
-
-      if (cleanupFailed) {
-        await DownloadJob.update(
-          {
-            status: 'failed',
-            error_message: `Network recovery cleanup failed: ${cleanupErrorMsg}`
-          },
-          {
-            where: { id: jobId, status: 'interrupted' }
-          }
-        )
         return false
       }
 
