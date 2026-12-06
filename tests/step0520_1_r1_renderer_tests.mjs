@@ -218,8 +218,9 @@ test('C1-THEME both actual pages use the active appearance variables for all met
     media: { id: 1, title: 'Theme fixture', platform: 'youtube' } }
   const processingJob = { ...active, id: 89, status: 'downloading', progress: 99 }
   const paused = { ...active, id: 90, status: 'paused' }
-  const transfer = { id: 88, attempt: 10, sequence: 1, stage: 'downloading', bytes: active.downloaded_bytes,
+  const frozen = { id: 88, attempt: 10, sequence: 1, stage: 'downloading', bytes: active.downloaded_bytes,
     total: active.total_bytes, confidence: 'exact', percent: 65.9, finished: false, speed: 3000000, eta: 32 }
+  let transfer = frozen
   const bridge = createMockWindowApi({ jobs: [active, processingJob, paused] })
   let processingStage = 'converting_video'
   let sequence = 1
@@ -236,6 +237,7 @@ test('C1-THEME both actual pages use the active appearance variables for all met
     processingJob.output_format = 'mp4'
     processingJob.video_download_mode = 'editing'
     sequence++
+    transfer = frozen
     const { root, container } = await renderStrict(env,
       env.React.createElement(MemoryRouter, null, env.React.createElement(Page)))
     try {
@@ -248,12 +250,14 @@ test('C1-THEME both actual pages use the active appearance variables for all met
       assert.match(fallback.parentElement.textContent, /Paused/)
       assert.equal(live.max, 100)
       const style = env.window.document.documentElement.style
+      const metrics = live.parentElement.textContent
       for (const preset of THEME_PRESETS) {
         setPresetTheme(preset.id)
         assert.equal(style.getPropertyValue('--theme-primary'), preset.primary)
         assert.equal(style.getPropertyValue('--theme-secondary-accent'), preset.secondary)
         assert.equal(meter('Network transfer'), live)
         assert.equal(meter('Converting video'), editing)
+        assert.equal(live.parentElement.textContent, metrics)
       }
       for (const bg of BACKGROUND_PRESETS) {
         setBackgroundPreset(bg.id)
@@ -275,6 +279,34 @@ test('C1-THEME both actual pages use the active appearance variables for all met
       sequence++
       assert.equal((await waitForDom(env, () => meter('Converting audio'))).position, -1)
       assert.equal(meter('Network transfer').value, 65.9)
+
+      setPresetTheme('golden')
+      transfer = { ...frozen, sequence: 2, bytes: 65435904, total: null, percent: null,
+        confidence: 'unknown', speed: 7235174, eta: null }
+      await waitForDom(env, () => live.position === -1)
+      assert.match(live.parentElement.textContent, /62\.4 MB downloaded.*6\.9 MB\/s.*Total size unavailable/)
+      const unknownText = live.parentElement.textContent
+      const requestCount = bridge.calls.length
+      setPresetTheme('ocean-blue')
+      setCustomBackgroundHex('#101316')
+      setCustomTheme('#FFFFFF')
+      assert.equal(live.parentElement.textContent, unknownText)
+      assert.equal(bridge.calls.length, requestCount)
+      assert.equal(style.getPropertyValue('--theme-primary'), '#FFFFFF')
+
+      transfer = { ...transfer, sequence: 3, total: 422454188, percent: 15.5, confidence: 'estimated', eta: 49 }
+      await waitForDom(env, () => live.value === 15.5)
+      assert.match(live.parentElement.textContent, /62\.4 MB \/ ~402\.9 MB.*~15\.5%.*6\.9 MB\/s.*~49 seconds remaining/)
+      assert.doesNotMatch(live.parentElement.textContent, /~~/)
+      const estimateText = live.parentElement.textContent
+      setPresetTheme('golden')
+      setCustomTheme('#000000')
+      assert.equal(live.parentElement.textContent, estimateText)
+
+      transfer = { ...transfer, sequence: 4, total: 436239360, percent: 15, confidence: 'exact', eta: 52 }
+      await waitForDom(env, () => live.value === 15)
+      assert.match(live.parentElement.textContent, /62\.4 MB \/ 416 MB.*15%.*6\.9 MB\/s/)
+      assert.equal(bridge.calls.some(({ method, path }) => method === 'POST' && /analyze|downloads/.test(path)), false)
     } finally {
       await unmountStrict(env, root)
       env.clearTrackedTimers()

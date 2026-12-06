@@ -169,6 +169,7 @@ POST /api/media/analyze
   - `data.platform` (_string_) is a stable provider ID of 1 to 50 characters matching `^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$`. The server derives it from the validated URL and registry. String validity alone grants no admission.
   - Internet Archive (`internetarchive`) and Jamendo (`jamendo`) are registered as disabled candidates. Their URLs remain unsupported in this endpoint.
   - `availableFormats.editingMp4` lists the resolutions with exact Editing & Playback acquisition plans. An empty list means no plan was found. `provisional` indicates missing source metadata and requires local inspection. All outputs still require verification. `sourceBytes` estimates transfer size when known. Existing `mp4Qualities` remains the Original Quality list.
+  - `availableFormats.originalMp4` optionally reports `quality`, `sourceBytes` (or null) and, when known, `sourceBytesIsEstimate` for the same Original Quality selection used by download preparation. These describe source transfer bytes, independent of the final output size and disk-space checks. The projection exposes no new source identifiers or stream URLs.
   - The current response fields and five existing IDs are preserved. Clients generated from the previous closed enum may need updating before future IDs are emitted.
 - **Error Responses:**
   - `400 Bad Request`: Invalid URL, unsupported scheme (`file://`, `ftp://`), loopback/private destination (`127.0.0.1`, `localhost`), credentials in URL, or nonstandard port.

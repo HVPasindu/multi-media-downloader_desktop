@@ -78,18 +78,24 @@ const runtime = {
             }) + '\n')
           if (selector.includes('+')) {
             if (runtime.checkLiveRate) {
+              progress(null, 15, '.video', 'downloading', 30000)
               progress('397', 10000, '.video', 'downloading', 30000)
+              assert.equal((await invoke(controller.getActiveDownloadProgressController)).data.data
+                .find((row) => row.id === id).total, null)
+              progress('140', 15, '.audio', 'downloading', 15000)
               const baseline = (await invoke(controller.getActiveDownloadProgressController)).data.data.find((row) => row.id === id)
+              assert.equal(baseline.bytes, 10015)
+              assert.equal(baseline.total, 45000)
               assert.equal(baseline.speed, null)
               await new Promise((resolve) => setTimeout(resolve, 300))
               progress('397', 20000, '.video', 'downloading', 30000)
               const advancing = (await invoke(controller.getActiveDownloadProgressController)).data.data.find((row) => row.id === id)
               assert.equal(advancing.attempt, baseline.attempt)
               assert.ok(advancing.sequence > baseline.sequence)
-              assert.equal(advancing.bytes, 20000)
+              assert.equal(advancing.bytes, 20015)
               assert.equal(advancing.total, 45000)
               assert.ok(advancing.speed > 0)
-              assert.equal(advancing.eta, Math.ceil(25000 / advancing.speed))
+              assert.equal(advancing.eta, Math.max(1, Math.round(24985 / advancing.speed)))
             }
             progress('397', 30000, '.video')
             const first = await invoke(controller.getActiveDownloadProgressController)

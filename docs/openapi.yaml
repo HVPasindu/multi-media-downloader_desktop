@@ -560,6 +560,22 @@ components:
                   type: array
                   items:
                     type: string
+                originalMp4:
+                  type: array
+                  description: Selected Original Quality transfer sizes from analysis, with no source identifiers.
+                  items:
+                    type: object
+                    required: [quality, sourceBytes]
+                    properties:
+                      quality:
+                        type: string
+                        pattern: '^\d+p$'
+                      sourceBytes:
+                        type: [integer, 'null']
+                        minimum: 1
+                      sourceBytesIsEstimate:
+                        type: boolean
+                        description: Present when sourceBytes is known.
                 editingMp4:
                   type: array
                   description: Exact editing acquisition plans by resolution. Local verification is still required.

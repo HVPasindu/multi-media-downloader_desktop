@@ -1,5 +1,6 @@
 import { DownloadError, DOWNLOAD_ERROR_CODES } from '../downloadErrorService.js'
 import { describeTransfer } from '../../coreModules/downloadOptimization/transferPolicy.js'
+import { summarizeTransferSize } from '../../coreModules/downloadOptimization/transferSize.js'
 
 const SAFE_FORMAT_ID = /^[a-z0-9][a-z0-9_-]{0,79}$/i
 const VIDEO = new Set(['h264', 'hevc', 'av1', 'vp9', 'vp8'])
@@ -77,9 +78,8 @@ function findEditingFormat(formats, quality, includeTransfer = false) {
       if (best && (score > best.score || (score === best.score && best.combined && !combined))) {
         continue
       }
-      const totalBytes = video.fileSize + (combined ? 0 : track.fileSize)
-      const sourceBytes = safeBytes(video.fileSize) && (combined || safeBytes(track.fileSize)) &&
-        safeBytes(totalBytes) ? totalBytes : null
+      const transfer = describeTransfer({ video, audio: combined ? null : track })
+      const { sourceBytes, sourceBytesIsEstimate = null } = summarizeTransferSize(transfer.streams)
       // Transfer estimates are informative. Preserve the existing declared-size disk hint.
       const requiredBytes = (diskSizeHint(video) + (combined ? 0 : diskSizeHint(track))) *
         (combined ? 3 : 4)
@@ -104,10 +104,10 @@ function findEditingFormat(formats, quality, includeTransfer = false) {
         requiresInspection: true,
         provisional,
         sourceBytes,
-        sourceBytesIsEstimate: sourceBytes === null ? null : Boolean(video.isApproximate || track.isApproximate),
+        sourceBytesIsEstimate,
         estimatedRequiredBytes: safeBytes(requiredBytes) ? requiredBytes : null,
         score,
-        ...(includeTransfer ? { transfer: describeTransfer({ video, audio: combined ? null : track }) } : {})
+        ...(includeTransfer ? { transfer } : {})
       }
     }
   }

@@ -3,6 +3,9 @@ import { promisify } from 'node:util'
 import { detectPlatform } from '../providers/providerManager.js'
 import { addEditingAvailability } from './videoCompatibility/compatibleFormatSelector.js'
 import { normalizeEditingSources } from './videoCompatibility/editingSourceFormats.js'
+import { findOriginalMp4Source } from './videoCompatibility/originalSourceSelection.js'
+import { describeTransfer } from '../coreModules/downloadOptimization/transferPolicy.js'
+import { createEquivalentSizeEvidence, resolveSourceSize, SOURCE_SIZE, summarizeTransferSize } from '../coreModules/downloadOptimization/transferSize.js'
 import { resolveYtDlpPath, resolveJavaScriptRuntimeOption } from './executablePathService.js'
 import { getAnalysisToolchainIdentity, inspectEngineDiagnostics } from './mediaEngineCompatibility.js'
 
@@ -854,6 +857,34 @@ export function parseMediaMetadata(metadata, platform, sourceUrl) {
     if (typeof id === 'string') formatIdCounts.set(id, (formatIdCounts.get(id) ?? 0) + 1)
   }
 
+  const readSizeDuration = (value) => {
+    const numeric = typeof value === 'number' || (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value.trim()))
+    const seconds = numeric ? Number(value) : extractValidPositiveDuration(value)
+    return Number.isFinite(seconds) && seconds > 0 && seconds <= Number.MAX_SAFE_INTEGER ? seconds : null
+  }
+  const mediaDuration = Array.isArray(metadata.entries) || ['playlist', 'multi_video'].includes(metadata._type)
+    ? null
+    : readSizeDuration(metadata.durationSeconds) ?? readSizeDuration(metadata.duration) ?? readSizeDuration(metadata.duration_string)
+  const readSizeEvidence = (format, role) => {
+    const url = format.url
+    const urlMetadata = typeof url === 'string' && url.length <= 8192 &&
+      /^https:\/\/(?:[a-z\d-]+\.)*(?:fbcdn\.net|cdninstagram\.com)\//i.test(url)
+      ? extractUrlMetadata(url) : null
+    return {
+      duration: readSizeDuration(format.duration) ?? readSizeDuration(format.duration_string) ??
+        readSizeDuration(urlMetadata?.durationSeconds) ?? mediaDuration,
+      // A resource hint with component-only bitrate evidence may describe just that component.
+      urlBitrate: role !== 'combined' || (!format.vbr && !format.abr) ? urlMetadata?.bitrateKbps : null
+    }
+  }
+  const equivalentSizes = createEquivalentSizeEvidence()
+  const sourceSize = (format, role, dimensions = {}) => {
+    const evidence = readSizeEvidence(format, role)
+    const size = resolveSourceSize(format, role, evidence)
+    equivalentSizes.record(format, role, dimensions, evidence, size)
+    return size
+  }
+
   // Audio-only source formats (separate audio tracks)
   const audioFormats = validFormats
     .filter((format) => isAudioOnlyFormat(format))
@@ -879,6 +910,7 @@ export function parseMediaMetadata(metadata, platform, sourceUrl) {
         ...(audioCodec === 'aac' && format.acodec !== 'aac' ? { audioCodecInferred: true } : {}),
         fileSize,
         isApproximate,
+        [SOURCE_SIZE]: sourceSize(format, 'audio'),
         audioBitrateKbps:
           validPositiveNumber(format.abr) ?? validPositiveNumber(format.tbr) ?? urlBitrate,
         totalBitrateKbps:
@@ -963,6 +995,7 @@ export function parseMediaMetadata(metadata, platform, sourceUrl) {
         audioIncluded,
         fileSize,
         isApproximate,
+        [SOURCE_SIZE]: sourceSize(format, audioIncluded ? 'combined' : 'video', { width, height }),
         videoBitrateKbps: validPositiveNumber(format.vbr),
         audioBitrateKbps: validPositiveNumber(format.abr),
         totalBitrateKbps,
@@ -980,26 +1013,15 @@ export function parseMediaMetadata(metadata, platform, sourceUrl) {
     mp4Formats,
     audioFormats
   }
-  const readSizeDuration = (value) => {
-    const numeric = typeof value === 'number' || (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value.trim()))
-    const seconds = numeric ? Number(value) : extractValidPositiveDuration(value)
-    return Number.isFinite(seconds) && seconds > 0 && seconds <= Number.MAX_SAFE_INTEGER ? seconds : null
-  }
-  const mediaDuration = readSizeDuration(metadata.durationSeconds) ??
-    readSizeDuration(metadata.duration) ?? readSizeDuration(metadata.duration_string)
-  addEditingAvailability(availableFormats, normalizeEditingSources(validFormats, formatIdCounts, (format, role) => {
-    const url = format.url
-    const urlMetadata = typeof url === 'string' && url.length <= 8192 &&
-      /^https:\/\/(?:[a-z\d-]+\.)*(?:fbcdn\.net|cdninstagram\.com)\//i.test(url)
-      ? extractUrlMetadata(url) : null
-    return {
-      duration: readSizeDuration(format.duration) ?? readSizeDuration(format.duration_string) ??
-        readSizeDuration(urlMetadata?.durationSeconds) ?? mediaDuration,
-      // A URL hint can describe one track. For combined media require no component-only
-      // bitrate evidence and use the Meta resource's own encoded bitrate.
-      urlBitrate: role !== 'combined' || (!format.vbr && !format.abr) ? urlMetadata?.bitrateKbps : null
-    }
-  }))
+  equivalentSizes.resolve()
+  availableFormats.originalMp4 = mp4Qualities.map((quality) => {
+    const plan = findOriginalMp4Source(availableFormats, quality)
+    if (!plan) return { quality, sourceBytes: null }
+    const { streams } = describeTransfer({ video: plan.videoFormat, audio: plan.audioFormat })
+    const identified = streams.every(({ id }) => id) && new Set(streams.map(({ id }) => id)).size === streams.length
+    return { quality, ...(identified ? summarizeTransferSize(streams) : { sourceBytes: null }) }
+  })
+  addEditingAvailability(availableFormats, normalizeEditingSources(validFormats, formatIdCounts, readSizeEvidence))
 
   return {
     id: metadata.id.trim(),

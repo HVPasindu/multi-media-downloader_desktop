@@ -9,8 +9,10 @@ export function readProgressFormatId(line, progressIndex) {
   const marker = 'APPLAN2_FORMAT:'
   const start = line.indexOf(marker)
   if (start < 0 || start >= progressIndex) return null
-  const match = /^"([a-z0-9][a-z0-9_-]{0,79})"\s*$/i.exec(line.slice(start + marker.length, progressIndex))
-  return match?.[1] ?? null
+  const value = line.slice(start + marker.length, progressIndex).trim()
+  if (value === '' || value === 'NA' || value === 'null') return null
+  const match = /^"([a-z0-9][a-z0-9_-]{0,79})"$/i.exec(value)
+  return match?.[1] ?? false
 }
 
 export function createTransferProgress(retainedOffset = 0, now = () => performance.now()) {
@@ -20,7 +22,8 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
   let records = []
   let observed = false
   let unattributed = 0
-  let ambiguous = false
+  let missingIdentity = false
+  let identityConflict = false
   let finished = false
   let sequence = 0
   let lastPublished = -Infinity
@@ -41,14 +44,15 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
     const sum = records.reduce((total, item) => total + item.bytes, 0)
     const bytes = Math.max(offset, unattributed, isByteCount(sum) ? sum : 0)
     const offsetAccountedFor = offset === 0 || records.length === 1 || records.every((r) => r.seen)
-    const known = observed && !ambiguous && offsetAccountedFor && records.length > 0 &&
-      records.every((r) => isTotal(r.total))
+    const known = observed && !missingIdentity && !identityConflict && offsetAccountedFor && records.length > 0 &&
+      records.every((r) => isTotal(r.total) && r.total >= r.bytes)
     const sumTotal = known ? records.reduce((total, r) => total + r.total, 0) : null
     const total = isTotal(sumTotal) && sumTotal >= bytes ? sumTotal : null
-    const confidence = total === null ? 'unknown' : records.some((r) => r.estimated) ? 'estimated' : 'exact'
+    const confidence = total === null ? 'unknown' : records.some((r) => !r.exact) ? 'estimated' : 'exact'
     const percent = finished ? 100 : total && stage === 'downloading'
       ? Math.min(99.9, Math.round((bytes / total) * 1000) / 10) : null
-    const seconds = total > bytes && speed > 0 && stage === 'downloading' ? Math.ceil((total - bytes) / speed) : null
+    const seconds = total > bytes && speed > 0 && stage === 'downloading'
+      ? Math.max(1, Math.round((total - bytes) / speed)) : null
     published = { attempt, sequence: ++sequence, stage, bytes, total, confidence, percent, finished,
       speed: stage === 'downloading' ? speed : null, eta: isTotal(seconds) ? seconds : null }
     lastPublished = time
@@ -64,9 +68,13 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
   publish(now(), true)
   return {
     select(transfer) {
-      records = (transfer?.streams ?? []).slice(0, 2).map(({ id, size }) => ({
-        id, bytes: 0, total: size?.bytes, estimated: size?.confidence === 'estimated',
-        nativeExact: false, seen: false, done: false
+      const streams = (transfer?.streams ?? []).slice(0, 2)
+      const ids = new Set(streams.map(({ id }) => id))
+      identityConflict = streams.some(({ id, identityAmbiguous }) =>
+        identityAmbiguous || (id != null && (typeof id !== 'string' || !SAFE_ID.test(id)))) ||
+        (streams.length > 1 && (ids.size !== streams.length || ids.has(null) || ids.has(undefined)))
+      records = streams.map(({ id, size }) => ({
+        id, bytes: 0, total: size?.bytes, exact: size?.confidence === 'exact', seen: false, done: false
       }))
       publish(now(), true)
     },
@@ -74,36 +82,54 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
       if (finished || (event.status !== 'downloading' && event.status !== 'finished') ||
           !isByteCount(event.downloaded_bytes) || records.length === 0) return false
       const validId = typeof id === 'string' && SAFE_ID.test(id)
-      const record = records.length === 1 && (!validId || !records[0].id)
-        ? records[0] : validId ? records.find((r) => r.id === id) : null
+      const missingId = id == null
+      const sole = records.length === 1 ? records[0] : null
+      const record = identityConflict ? null
+        : sole && (missingId || (validId && !sole.id)) ? sole
+        : validId ? records.find((r) => r.id === id) : null
       // The first count of another resumed stream can include retained bytes.
       const resumedStreamBaseline = offset > 0 && record && !record.seen && event.downloaded_bytes > 0
       if (!record) {
-        ambiguous = true
+        if (missingId) missingIdentity = true
+        else identityConflict = true
         unattributed = Math.max(unattributed, event.downloaded_bytes)
+      } else if (record.done) {
+        return false
+      } else if (event.downloaded_bytes < record.bytes) {
+        identityConflict = true
       } else {
-        if (record.done || event.downloaded_bytes < record.bytes) return false
         const aggregate = records.reduce((sum, r) => sum + (r === record ? event.downloaded_bytes : r.bytes), 0)
         if (!isByteCount(aggregate)) return false
         if (!record.id && validId) record.id = id
         record.seen = true
         record.bytes = event.downloaded_bytes
-        record.done = event.status === 'finished'
+        record.done = event.status === 'finished' &&
+          (!isTotal(event.total_bytes) || event.total_bytes === record.bytes)
         if (isTotal(event.total_bytes)) {
           record.total = event.total_bytes
-          record.estimated = false
-          record.nativeExact = true
-        } else if (!record.nativeExact && isTotal(event.total_bytes_estimate)) {
+          record.exact = true
+        } else if (record.done && isTotal(record.bytes)) {
+          record.total = record.bytes
+          record.exact = true
+        } else if (!record.exact && isTotal(event.total_bytes_estimate)) {
           record.total = event.total_bytes_estimate
-          record.estimated = true
         }
       }
+      // Every expected counter must cover the largest unidentified observation.
+      // This proves the retained count is already covered regardless of its role.
+      const reconciled = missingIdentity && !identityConflict &&
+        records.every((r) => r.seen && r.bytes >= unattributed)
+      if (reconciled) {
+        missingIdentity = false
+        unattributed = 0
+      }
+      const ambiguous = missingIdentity || identityConflict
       observed = true
       const time = now()
       const bytes = Math.max(offset, unattributed, records.reduce((sum, r) => sum + r.bytes, 0))
       if (event.downloaded_bytes > 0 && firstBytesAt === null) firstBytesAt = time
       const advanced = bytes > highWater
-      if (!ambiguous && (!sample || resumedStreamBaseline || (advanced && time - lastBytesAt >= STALE_MS))) {
+      if (!ambiguous && (!sample || reconciled || resumedStreamBaseline || (advanced && time - lastBytesAt >= STALE_MS))) {
         sample = { bytes, time }
         speed = null
       } else if (!ambiguous && bytes > sample.bytes && time - sample.time >= SAMPLE_MS) {
@@ -116,7 +142,7 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
       if (ambiguous) speed = null
       const changedStage = stage !== 'downloading'
       stage = 'downloading'
-      publish(time, changedStage || event.status === 'finished' || (published.speed !== null && speed === null))
+      publish(time, changedStage || reconciled || event.status === 'finished' || (published.speed !== null && speed === null))
       return !ambiguous && records.every((r) => r.done)
     },
     finish(next) {

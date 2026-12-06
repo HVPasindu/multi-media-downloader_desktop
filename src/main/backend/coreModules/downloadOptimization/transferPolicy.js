@@ -1,3 +1,5 @@
+import { isTransferSize, SOURCE_SIZE } from './transferSize.js'
+
 const DELIVERY = new Map([
   ['http', 'direct'],
   ['https', 'direct'],
@@ -12,12 +14,15 @@ function describeStream(format, role) {
   const protocol = typeof format?.protocol === 'string' ? format.protocol.trim().toLowerCase() : null
   const id = typeof format?.formatId === 'string' && SAFE_ID.test(format.formatId) &&
     !format.formatIdAmbiguous ? format.formatId : null
-  const bytes = Number.isSafeInteger(format?.fileSize) && format.fileSize > 0 ? format.fileSize : null
+  const resolved = format?.[SOURCE_SIZE]
+  const bytes = resolved ? resolved.bytes : isTransferSize(format?.fileSize) ? format.fileSize : null
   return {
     id,
     role,
     delivery: DELIVERY.get(protocol) ?? 'unknown',
-    size: { bytes, confidence: bytes === null ? 'unknown' : format.isApproximate ? 'estimated' : 'exact' }
+    size: { bytes, confidence: resolved?.confidence ??
+      (bytes === null ? 'unknown' : format.isApproximate ? 'estimated' : 'exact') },
+    ...(format?.formatId != null && !id ? { identityAmbiguous: true } : {})
   }
 }
 

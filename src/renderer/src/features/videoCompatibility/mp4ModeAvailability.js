@@ -2,7 +2,9 @@ import { estimateMp4QualitySize, extractMp4Qualities, formatBytes } from '../../
 
 export function getMp4ModeAvailability(media, mode) {
   if (mode === 'original') {
-    return { known: true, qualities: extractMp4Qualities(media), entries: new Map() }
+    const projection = media?.availableFormats?.originalMp4
+    return { known: true, qualities: extractMp4Qualities(media),
+      entries: new Map((Array.isArray(projection) ? projection : []).map((entry) => [entry.quality, entry])) }
   }
   const projection = media?.availableFormats?.editingMp4
   if (!Array.isArray(projection)) return { known: false, qualities: [], entries: new Map() }
@@ -20,7 +22,10 @@ export function resolveModeQuality(selection, qualities) {
 }
 
 export function getMp4ModeSize(media, mode, quality, availability) {
-  if (mode === 'original') return estimateMp4QualitySize(media, quality)
+  if (mode === 'original' && !Array.isArray(media?.availableFormats?.originalMp4)) {
+    const estimate = estimateMp4QualitySize(media, quality)
+    return estimate === 'Size unavailable' ? 'Transfer size unavailable' : 'Size hint ' + estimate
+  }
   const requested = resolveModeQuality(quality, availability.qualities)
   const entry = availability.entries.get(requested)
   const bytes = entry?.sourceBytes

@@ -126,7 +126,8 @@ test('C-LIVE bounded UTF-8 records survive split chunks and oversized lines', ()
   assert.deepEqual(received, ['snow ☃', 'other', 'APPLAN2_FINAL_FILE:valid'])
   const line = '[download] 33% APPLAN2_FORMAT:"v" APPLAN2_PROGRESS:{}'
   assert.equal(readProgressFormatId(line, line.indexOf('APPLAN2_PROGRESS:')), 'v')
-  assert.equal(readProgressFormatId(line.replace('"v"', 'NA'), line.indexOf('APPLAN2_PROGRESS:')), null)
+  const missingId = line.replace('"v"', 'NA')
+  assert.equal(readProgressFormatId(missingId, missingId.indexOf('APPLAN2_PROGRESS:')), null)
 })
 
 test('C-DB coalesces 1000 checkpoints while one write is blocked and reports failure', async () => {
