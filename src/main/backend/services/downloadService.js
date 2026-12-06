@@ -55,7 +55,7 @@ import { createTransferProgress, readProgressFormatId, isByteCount } from '../co
 import { createLineReader } from '../coreModules/liveProgress/lineReader.js'
 import { createProgressCheckpoint } from '../coreModules/liveProgress/progressCheckpoint.js'
 import {
-  captureTransferCheckpoint, checkRetainedSelection, readTransferCheckpoint, reconcileTransferCheckpoint
+  captureTransferCheckpoint, checkRetainedSelection, getRetainedTransfer, readTransferCheckpoint, reconcileTransferCheckpoint
 } from '../coreModules/liveProgress/transferContinuity.js'
 import {
   convertEditingSource,
@@ -1939,9 +1939,13 @@ async function executeDownloadJobAttempt(jobId, options) {
     latestObservedBytes = Math.max(latestObservedBytes, downloadedBytes)
     downloadedBytes = latestObservedBytes
 
+    const inconclusive = live.hasInconclusiveSize()
+    const prior = totalBytes == null && inconclusive ? getRetainedTransfer(claimedJob) : null
+    const retained = prior?.bytes === downloadedBytes ? prior : null
     const currentTotalBytes = Number.isSafeInteger(totalBytes) && totalBytes >= downloadedBytes && totalBytes > 0
-      ? totalBytes : null
-    const currentTotalIsEstimate = currentTotalBytes !== null && Boolean(totalBytesIsEstimate)
+      ? totalBytes : retained?.total ?? null
+    const currentTotalIsEstimate = currentTotalBytes !== null &&
+      (retained ? retained.confidence === 'estimated' : Boolean(totalBytesIsEstimate))
     latestObservedTotalBytes = currentTotalBytes
     latestObservedTotalIsEstimate = currentTotalIsEstimate
 
@@ -1975,7 +1979,7 @@ async function executeDownloadJobAttempt(jobId, options) {
 
     // Preserve the existing ordered database queue
     const durable = selectedForTransfer ? captureTransferCheckpoint(claimedJob, execution, {
-      bytes: downloadedBytes, total: currentTotalBytes, streams: live.streamSizes()
+      bytes: downloadedBytes, total: live.checkpoint().total, inconclusive, streams: live.streamSizes()
     }) : undefined
     checkpoint.schedule({ bytes: [downloadedBytes, currentTotalBytes, currentTotalIsEstimate, true, durable] })
   }
@@ -1988,7 +1992,7 @@ async function executeDownloadJobAttempt(jobId, options) {
   const retainedFields = (bytes, partial, downloadPath) => {
     const current = live.checkpoint()
     const raw = selectedForTransfer ? captureTransferCheckpoint(claimedJob, execution, {
-      ...current, bytes, streams: live.streamSizes()
+      ...current, bytes, inconclusive: live.hasInconclusiveSize(), streams: live.streamSizes()
     }) : claimedJob.transfer_checkpoint
     const job = { id: jobId, media_id: claimedJob.media_id, output_format: claimedJob.output_format,
       video_download_mode: claimedJob.video_download_mode, quality: claimedJob.quality,
@@ -2302,6 +2306,7 @@ async function executeDownloadJobAttempt(jobId, options) {
       preserveConflictingPartial = true
       const partial = await timeStage('retained_partial_verification', () =>
         verifyJobPartialDownload(jobId, execution.downloadPath, {
+          transferJob: claimedJob,
           savedDownloadedBytes: Math.max(claimedJob.downloaded_bytes || 0, saved.bytes),
           savedProgress: claimedJob.progress
         }))
@@ -2689,9 +2694,10 @@ async function executeDownloadJobAttempt(jobId, options) {
         let reconciledBytes = currentBytes
         let partialInspectionError = null
 
-        if (cleanPath && (currentProgress > 0 || currentBytes > 0)) {
+        if (cleanPath && (currentProgress > 0 || currentBytes > 0 || readTransferCheckpoint(latestJob))) {
           try {
             partialResult = await verifyJobPartialDownload(jobId, cleanPath, {
+              transferJob: latestJob,
               savedDownloadedBytes: currentBytes,
               savedProgress: currentProgress
             })
@@ -2824,6 +2830,7 @@ async function executeDownloadJobAttempt(jobId, options) {
         let partialResult
         try {
           partialResult = await verifyJobPartialDownload(jobId, cleanPath, {
+            transferJob: latestJob,
             savedDownloadedBytes: currentBytes,
             savedProgress: currentProgress
           })

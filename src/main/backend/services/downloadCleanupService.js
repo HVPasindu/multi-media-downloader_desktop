@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { mkdir, rm, lstat, readdir, rmdir, realpath, unlink } from 'node:fs/promises'
+import { matchesEarlyTransferFiles } from '../coreModules/liveProgress/transferContinuity.js'
 
 // Dedicated hidden subfolder for job-isolated partial and intermediate files
 export const PARTIAL_DOWNLOADS_DIR_NAME = '.applan2-partial-downloads'
@@ -697,6 +698,7 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
   const normalizedDownloadPath = path.resolve(downloadPath.trim())
   const validFiles = []
   const retainedNames = new Set()
+  const earlyOwnedFiles = []
   let totalBytes = 0
   const jobMarker = `[job-${jobId}]`
   const isInside = (target) => {
@@ -706,12 +708,14 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
   const isPartialMedia = (name) => name.endsWith('.part') && !/\.part-frag\d+/i.test(name)
   const isFinishedStream = (name) => name.includes(jobMarker) &&
     /\.f[a-z0-9_-]+\.(?:mp4|m4a|webm|mkv|aac|opus|mp3|ts)$/i.test(name)
-  const countMedia = (name, file, fileStat, inWorkspace = false) => {
+  const countMedia = (name, file, fileStat, inWorkspace = false, earlyOwned = false) => {
     if ((!isPartialMedia(name) && !(inWorkspace && isFinishedStream(name))) || !fileStat.isFile() || fileStat.size <= 0) return
     const key = name.toLowerCase().replace(/\.part$/, '')
     if (retainedNames.has(key)) return
     retainedNames.add(key)
-    validFiles.push({ path: file, size: fileStat.size })
+    const entry = { path: file, size: fileStat.size }
+    validFiles.push(entry)
+    if (earlyOwned && earlyOwnedFiles.length <= 2) earlyOwnedFiles.push(entry)
     totalBytes += fileStat.size
   }
 
@@ -823,7 +827,10 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
               isResumable: false
             }
           }
-          countMedia(tempEntry, fullTempPath, fileStat, true)
+          countMedia(tempEntry, fullTempPath, fileStat, true,
+            options.transferJob?.id === jobId && fileStat.nlink === 1 &&
+            realTempDir.toLowerCase() === jobTempPath.toLowerCase() &&
+            realFile.toLowerCase() === fullTempPath.toLowerCase())
         } catch {
           // Ignore
         }
@@ -853,7 +860,8 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
   ) {
     // When SQLite explicitly records 0 saved bytes and 0 progress (e.g. fresh job or post-rejection reset),
     // any existing partial file on disk is an uncheckpointed stale artifact and cannot be safely resumed.
-    if (totalBytes > 0) {
+    if (totalBytes > 0 && !matchesEarlyTransferFiles(options.transferJob, normalizedDownloadPath,
+      earlyOwnedFiles, totalBytes)) {
       isConsistent = false
     }
   }

@@ -95,6 +95,7 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
     if (job.status === 'paused') {
       const partial = downloadPath && !hasChangedTransferDestination(job, downloadPath) &&
         await verifyJobPartialDownload(job.id, downloadPath, {
+          transferJob: job,
           savedDownloadedBytes: job.downloaded_bytes, savedProgress: job.progress
         }).catch(() => null)
       const transfer_checkpoint = reconcileTransferCheckpoint(job, downloadPath, partial)
@@ -147,6 +148,7 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
       if (downloadPath) {
         try {
           partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
+            transferJob: job,
             savedDownloadedBytes: job.downloaded_bytes,
             savedProgress: job.progress
           })
@@ -189,7 +191,7 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
 
     // Online recovery flow:
     if (job.status === 'downloading' || job.status === 'interrupted' ||
-        (job.status === 'queued' && (job.downloaded_bytes > 0 || job.progress > 0))) {
+        (job.status === 'queued' && (job.downloaded_bytes > 0 || job.progress > 0 || readTransferCheckpoint(job)))) {
       if (!downloadPath) {
         await job.update({
           status: 'failed',
@@ -208,6 +210,7 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
       if (downloadPath) {
         try {
           partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
+            transferJob: job,
             savedDownloadedBytes: job.downloaded_bytes,
             savedProgress: job.progress
           })
@@ -232,7 +235,8 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
           `[recovery] Resumable job ${job.id} preserved (progress: ${job.progress}%, bytes: ${reconciledBytes})`
         )
       } else {
-        if (readTransferCheckpoint(job)?.bytes > 0) {
+        if (readTransferCheckpoint(job)?.bytes > 0 ||
+            (partialResult?.isValid && !(job.downloaded_bytes > 0) && !(job.progress > 0))) {
           await job.update({ status: 'failed', error_message: 'Retained transfer data could not be verified. Existing partial files were preserved.' })
           continue
         }

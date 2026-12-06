@@ -239,6 +239,7 @@ export async function resumeInterruptedNetworkJobs(options = {}) {
 
         try {
           partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
+            transferJob: currentJob,
             savedDownloadedBytes: Math.max(currentJob.downloaded_bytes || 0, readTransferCheckpoint(currentJob)?.bytes ?? 0),
             savedProgress: currentJob.progress
           })
@@ -301,7 +302,8 @@ export async function resumeInterruptedNetworkJobs(options = {}) {
             `[network-recovery] Job ${job.id} restored to 'queued' (progress: ${currentJob.progress}%, bytes: ${reconciledBytes})`
           )
         } else {
-          if (readTransferCheckpoint(recheckAfterVerify)?.bytes > 0) {
+          if (readTransferCheckpoint(recheckAfterVerify)?.bytes > 0 ||
+              (partialResult?.isValid && !(currentJob.downloaded_bytes > 0) && !(currentJob.progress > 0))) {
             await DownloadJob.update({ status: 'failed', error_message: 'Retained transfer data could not be verified. Existing partial files were preserved.' },
               { where: { id: job.id, status: 'interrupted' } })
             clearJobRetryState(job.id)
@@ -577,6 +579,7 @@ export async function resumeSingleInterruptedJob(jobId) {
     let partialResult
     try {
       partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
+        transferJob: job,
         savedDownloadedBytes: Math.max(job.downloaded_bytes || 0, readTransferCheckpoint(job)?.bytes ?? 0),
         savedProgress: job.progress
       })
@@ -608,7 +611,8 @@ export async function resumeSingleInterruptedJob(jobId) {
       if (!recheck || recheck.status !== 'interrupted') {
         return false
       }
-      if (readTransferCheckpoint(recheck)?.bytes > 0) {
+      if (readTransferCheckpoint(recheck)?.bytes > 0 ||
+          (partialResult?.isValid && !(job.downloaded_bytes > 0) && !(job.progress > 0))) {
         await DownloadJob.update({ status: 'failed', error_message: 'Retained transfer data could not be verified. Existing partial files were preserved.' },
           { where: { id: jobId, status: 'interrupted' } })
         clearJobRetryState(jobId)

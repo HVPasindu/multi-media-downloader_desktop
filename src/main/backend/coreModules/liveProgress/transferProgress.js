@@ -21,6 +21,8 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
   let stage = 'preparing'
   let records = []
   let observed = false
+  let sawNativeSize = false
+  let needsRetainedAssociation = false
   let retainedPlanMatches = false
   let unattributed = 0
   let missingIdentity = false
@@ -39,8 +41,10 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
   function checkpoint() {
     const sum = records.reduce((total, item) => total + item.bytes, 0)
     const bytes = Math.max(offset, unattributed, isByteCount(sum) ? sum : 0)
-    const offsetAccountedFor = retainedPlanMatches || offset === 0 || records.length === 1 || records.every((r) => r.seen)
-    const known = (observed || retainedPlanMatches) && !missingIdentity && !identityConflict && offsetAccountedFor && records.length > 0 &&
+    const offsetAccountedFor = retainedPlanMatches || offset === 0 || records.length === 1 ||
+      (records.every((r) => r.seen) && isByteCount(sum) && sum >= offset)
+    const known = (observed || retainedPlanMatches) && !missingIdentity && !identityConflict &&
+      !needsRetainedAssociation && offsetAccountedFor && records.length > 0 &&
       records.every((r) => isTotal(r.total) && r.total >= r.bytes)
     const sumTotal = known ? records.reduce((total, r) => total + r.total, 0) : null
     const total = isTotal(sumTotal) && sumTotal >= bytes ? sumTotal : null
@@ -84,11 +88,14 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
         id, bytes: retainedPlanMatches ? retainedStreams[i]?.retained ?? 0 : 0,
         total: size?.bytes, exact: size?.confidence === 'exact', seen: false, done: false
       }))
+      needsRetainedAssociation = retainedStreams.length > 1 &&
+        records.reduce((sum, record) => sum + record.bytes, 0) < offset
       publish(now(), true)
     },
     consume(event, id) {
       if (finished || (event.status !== 'downloading' && event.status !== 'finished') ||
           !isByteCount(event.downloaded_bytes) || records.length === 0) return false
+      const prevSum = records.reduce((sum, r) => sum + r.bytes, 0)
       const validId = typeof id === 'string' && SAFE_ID.test(id)
       const missingId = id == null
       const sole = records.length === 1 ? records[0] : null
@@ -115,12 +122,15 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
         record.done = event.status === 'finished' &&
           (!isTotal(event.total_bytes) || event.total_bytes === record.bytes)
         if (isTotal(event.total_bytes)) {
+          sawNativeSize = true
           record.total = event.total_bytes
           record.exact = true
         } else if (record.done && isTotal(record.bytes)) {
+          sawNativeSize = true
           record.total = record.bytes
           record.exact = true
         } else if (!record.exact && isTotal(event.total_bytes_estimate)) {
+          sawNativeSize = true
           record.total = event.total_bytes_estimate
         }
       }
@@ -132,13 +142,20 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
         missingIdentity = false
         unattributed = 0
       }
-      const ambiguous = missingIdentity || identityConflict
+      const nextSum = records.reduce((sum, r) => sum + r.bytes, 0)
+      const associated = needsRetainedAssociation && records.every((r) => r.seen) && nextSum >= offset
+      if (associated) needsRetainedAssociation = false
+      const legacyOffsetReconciled = !retainedPlanMatches && offset > 0 && records.length > 1 &&
+        records.every((r) => r.seen) && prevSum < offset && nextSum >= offset
+      const unresolvedAggregate = !retainedPlanMatches && offset > 0 && records.length > 1 &&
+        records.every((r) => r.seen) && nextSum < offset
+      const ambiguous = missingIdentity || identityConflict || needsRetainedAssociation || unresolvedAggregate
       observed = true
       const time = now()
-      const bytes = Math.max(offset, unattributed, records.reduce((sum, r) => sum + r.bytes, 0))
+      const bytes = Math.max(offset, unattributed, nextSum)
       if (event.downloaded_bytes > 0 && firstBytesAt === null) firstBytesAt = time
       const advanced = bytes > highWater
-      if (!ambiguous && (!sample || reconciled || resumedStreamBaseline || (advanced && time - lastBytesAt >= STALE_MS))) {
+      if (!ambiguous && (!sample || reconciled || associated || legacyOffsetReconciled || resumedStreamBaseline || (advanced && time - lastBytesAt >= STALE_MS))) {
         sample = { bytes, time }
         speed = null
       } else if (!ambiguous && bytes > sample.bytes && time - sample.time >= SAMPLE_MS) {
@@ -151,7 +168,7 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
       if (ambiguous) speed = null
       const changedStage = stage !== 'downloading'
       stage = 'downloading'
-      publish(time, changedStage || reconciled || event.status === 'finished' || (published.speed !== null && speed === null))
+      publish(time, changedStage || reconciled || associated || event.status === 'finished' || (published.speed !== null && speed === null))
       return !ambiguous && records.every((r) => r.done)
     },
     finish(next) {
@@ -162,6 +179,7 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
     },
     setStage,
     checkpoint,
+    hasInconclusiveSize: () => !sawNativeSize && !missingIdentity && !identityConflict,
     streamSizes: () => records.map(({ id, total, exact }) => ({
       id, bytes: total ?? null, confidence: total == null ? 'unknown' : exact ? 'exact' : 'estimated'
     })),

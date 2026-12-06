@@ -767,6 +767,7 @@ export async function resumeDownloadJob(jobId, options = {}) {
       let isResumable = false
       try {
         const partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
+          transferJob: job,
           savedDownloadedBytes: savedBytes,
           savedProgress: job.progress
         })

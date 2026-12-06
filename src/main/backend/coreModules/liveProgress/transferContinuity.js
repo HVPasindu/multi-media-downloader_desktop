@@ -15,6 +15,21 @@ const destination = (path) => typeof path === 'string' && path
   ? createHash('sha256').update(process.platform === 'win32' ? path.toLowerCase() : path).digest('hex') : null
 const mode = (job) => job.output_format === 'mp3' ? 'mp3' : job.video_download_mode ?? 'original'
 const quality = (job) => job.output_format === 'mp3' ? job.audio_bitrate_kbps : job.quality
+const MEDIA_SUFFIX = /\.(?:mp4|m4a|webm|mkv|aac|opus|mp3|ts)(?:\.part)?$/i
+
+function matchingRole(file, streams, jobId) {
+  const name = basename(file)
+  const marker = `[job-${jobId}]`
+  const at = name.lastIndexOf(marker)
+  if (at < 0) return -1
+  const suffix = name.slice(at + marker.length)
+  if (!MEDIA_SUFFIX.test(suffix)) return -1
+  const format = /^\.f([a-z0-9_-]+)\./i.exec(suffix)?.[1]
+  if (format) return streams.findIndex((stream) => stream.id === format) >= 0
+    ? streams.findIndex((stream) => stream.id === format)
+    : streams.length === 1 && streams[0].id === null ? 0 : -1
+  return streams.length === 1 && /^\.[a-z0-9]+(?:\.part)?$/i.test(suffix) ? 0 : -1
+}
 
 function validStream(stream) {
   return keysAre(stream, ['id', 'role', 'delivery', 'size', 'confidence', 'retained']) &&
@@ -74,6 +89,9 @@ function encode(data, job) {
 export function captureTransferCheckpoint(job, execution, snapshot) {
   const streams = execution?.transfer?.streams
   if (!streams?.length || streams.some((s) => s.identityAmbiguous)) return null
+  const prior = snapshot.inconclusive && snapshot.total == null ? readTransferCheckpoint(job) : null
+  if (prior?.verified && prior.complete && prior.bytes === snapshot.bytes &&
+      checkRetainedSelection(job, execution) !== 'changed') return job.transfer_checkpoint
   const selected = streams.map(({ id, role, delivery, size }, index) => {
     const live = snapshot.streams?.[index]
     const value = live && (id == null || live.id === id) && live.bytes !== null ? live : size
@@ -93,14 +111,15 @@ export function reconcileTransferCheckpoint(job, path, verification) {
       !positive(verification.reconciledBytes)) return null
   const verifiedBytes = verification.reconciledBytes
   const files = verification.files ?? []
-  const streams = data.streams.map((stream) => {
-    const matches = data.streams.length === 1 ? files : files.filter(({ path }) =>
-      basename(path).includes('.f' + stream.id + '.'))
+  const streams = data.streams.map((stream, i) => {
+    const matches = files.filter(({ path }) => matchingRole(path, data.streams, job.id) === i)
     const retained = matches.length === 1 && positive(matches[0].size) ? matches[0].size : null
     return { ...stream, retained }
   })
   const sum = streams.reduce((n, s) => n + (s.retained ?? 0), 0)
-  if (sum !== verifiedBytes) for (const stream of streams) stream.retained = null
+  if (sum > verifiedBytes || (sum !== verifiedBytes && streams.every((s) => s.retained !== null))) {
+    for (const stream of streams) stream.retained = null
+  }
   for (const stream of streams) {
     if (stream.size !== null && stream.retained > stream.size) {
       stream.size = null
@@ -111,6 +130,25 @@ export function reconcileTransferCheckpoint(job, path, verification) {
   next.complete = data.complete && sizeOf(next) !== null &&
     !streams.some(({ size, retained }) => size !== null && retained > size)
   return encode(next, job)
+}
+
+// A pre-dispatch checkpoint can qualify early files only in the verified job
+// workspace. This establishes local association, never remote byte identity.
+export function matchesEarlyTransferFiles(job, path, ownedFiles, totalBytes) {
+  if (!job || !ACTIVE.has(job.status)) return false
+  const data = readTransferCheckpoint(job)
+  if (!data || data.verified || data.bytes !== 0 || data.destination !== destination(path) ||
+      !positive(totalBytes) || !ownedFiles.length || ownedFiles.length > data.streams.length) return false
+  const roles = new Set()
+  let sum = 0
+  for (const file of ownedFiles) {
+    const index = matchingRole(file.path, data.streams, job.id)
+    if (index < 0 || roles.has(index) || !positive(file.size) ||
+        (data.streams[index].confidence === 'exact' && file.size > data.streams[index].size)) return false
+    roles.add(index)
+    sum += file.size
+  }
+  return sum === totalBytes
 }
 
 export function hasChangedTransferDestination(job, path) {
