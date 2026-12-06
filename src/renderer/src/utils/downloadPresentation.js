@@ -272,9 +272,11 @@ export function normalizeDownloadJob(job, speedTracker = null) {
   const stageLabel = isDownloading && job.video_download_mode === 'editing'
     ? EDITING_STAGES.get(job.processing?.stage) : null
   const percent = job.processing?.percent
+  const processingEta = formatEta(job.processing?.eta)
   const processing = stageLabel ? {
     label: stageLabel,
     percent: Number.isInteger(percent) && percent >= 0 && percent <= 99 ? percent : null,
+    ...(processingEta ? { eta: processingEta } : {}),
     transfer: downloadedBytes > 0 ? `Download finished — ${downloadedBytesFormatted}` : 'Download finished'
   } : null
   const isPreparingEditing = isDownloading && job.video_download_mode === 'editing' && progress >= 99

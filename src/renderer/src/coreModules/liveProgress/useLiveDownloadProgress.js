@@ -20,7 +20,8 @@ export function reconcileLiveProgress(previous, rows) {
     }
     const same = last?.attempt === row.attempt && last.sequence === row.sequence &&
       last.stalled === row.stalled && last.speed === row.speed && last.eta === row.eta &&
-      last.processing?.stage === row.processing?.stage && last.processing?.percent === row.processing?.percent
+      last.processing?.stage === row.processing?.stage && last.processing?.percent === row.processing?.percent &&
+      last.processing?.eta === row.processing?.eta
     next.set(row.id, same ? last : row)
   }
   if (next.size === previous.size && [...next].every(([id, row]) => previous.get(id) === row)) return previous
@@ -46,7 +47,8 @@ function poll() {
   }).catch(() => {
     if (generation !== epoch || !listeners.size) return
     publish(reconcileLiveProgress(snapshots, [...snapshots.values()].map((row) =>
-      ({ ...row, speed: null, eta: null, stalled: true }))))
+      ({ ...row, speed: null, eta: null, stalled: true,
+        processing: row.processing ? { ...row.processing, eta: null } : null }))))
   }).finally(() => {
     request = null
     if (listeners.size) timer = setTimeout(poll, generation === epoch ? INTERVAL_MS : 0)

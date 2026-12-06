@@ -18,8 +18,10 @@ export function withLiveProgress(item, snapshot) {
   if (snapshot?.finished) {
     const processing = snapshot.processing
     const label = STAGES[processing?.stage ?? snapshot.stage] ?? 'Finalizing'
+    const eta = formatEta(processing?.eta)
     return { ...item, live: snapshot, processing: {
       label, percent: Number.isInteger(processing?.percent) ? processing.percent : null,
+      ...(eta ? { eta } : {}),
       transfer: snapshot.bytes > 0 ? `Download finished — ${formatBytes(snapshot.bytes)}` : 'Download finished'
     } }
   }

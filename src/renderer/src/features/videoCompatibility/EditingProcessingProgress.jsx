@@ -11,6 +11,7 @@ export default function EditingProcessingProgress({ processing }) {
         value={processing.percent ?? undefined}
         className="download-progress-bar h-1.5 w-full"
       />
+      {processing.eta && <span>{processing.eta} remaining in processing</span>}
     </div>
   )
 }

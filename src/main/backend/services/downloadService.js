@@ -1,5 +1,6 @@
 import { getDatabase } from '../config/database.js'
 import { spawn, execFile } from 'node:child_process'
+import { availableParallelism } from 'node:os'
 import { getSavedDownloadPath } from './downloadSettingsService.js'
 import { getDefaultDownloadPath, resolveValidatedDownloadPath } from './downloadPathService.js'
 import { stat, lstat } from 'node:fs/promises'
@@ -54,6 +55,7 @@ import { findOriginalMp4Source } from './videoCompatibility/originalSourceSelect
 import { createTransferProgress, readProgressFormatId, isByteCount } from '../coreModules/liveProgress/transferProgress.js'
 import { createLineReader } from '../coreModules/liveProgress/lineReader.js'
 import { createProgressCheckpoint } from '../coreModules/liveProgress/progressCheckpoint.js'
+import { editingThreadBudget } from '../coreModules/resourceManagement/editingThreadBudget.js'
 import {
   captureTransferCheckpoint, checkRetainedSelection, getRetainedTransfer, readTransferCheckpoint,
   reconcileTransferCheckpoint, withholdTransferCheckpoint
@@ -184,6 +186,7 @@ export async function shutdownActiveDownloads({ timeoutMs = 5000 } = {}) {
   }
 
   console.log(`[download] Shutting down ${jobEntries.length} active download process(es)...`)
+  const started = performance.now()
 
   for (const [, processEntry] of jobEntries) {
     processEntry.shutdownRequested = true
@@ -201,6 +204,20 @@ export async function shutdownActiveDownloads({ timeoutMs = 5000 } = {}) {
       }
     })
   )
+
+  // Process exit and progress flush can precede the durable interrupted-state
+  // update. Let each owned attempt settle before the caller closes SQLite.
+  let timer
+  try {
+    await Promise.race([
+      Promise.allSettled(jobEntries.map(([, entry]) => entry.executionSettled)),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, timeoutMs - (performance.now() - started)))
+      })
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
 
   try {
     await withCompletionWriteLock(async () => {})
@@ -514,6 +531,7 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
             processEntry.editingProcessing = existingEntry.editingProcessing
             processEntry.liveProgress = existingEntry.liveProgress
             processEntry.flushForShutdown = existingEntry.flushForShutdown
+            processEntry.executionSettled = existingEntry.executionSettled
             processEntry.cancelRequested = Boolean(existingEntry.cancelRequested)
             processEntry.pauseRequested = Boolean(existingEntry.pauseRequested)
             processEntry.shutdownRequested = Boolean(existingEntry.shutdownRequested)
@@ -1640,16 +1658,23 @@ export async function verifyFinalMediaContent(filePath, expectedFormat, options 
   return true
 }
 
+function currentEditingProcessing(entry) {
+  const status = entry?.editingProcessing?.current
+  if (!status) return null
+  const { updatedAt, eta, ...view } = status
+  return eta != null && performance.now() - updatedAt <= 5000 ? { ...view, eta } : view
+}
+
 export function getEditingProcessing(job) {
   if (job.status !== 'downloading' || !isEditingJob(job)) return null
-  return activeDownloadProcesses.get(job.id)?.editingProcessing?.current ?? null
+  return currentEditingProcessing(activeDownloadProcesses.get(job.id))
 }
 
 export function listActiveDownloadProgress() {
   const rows = []
   for (const [id, entry] of activeDownloadProcesses) {
     if (!entry.liveProgress || entry.cancelRequested || entry.pauseRequested || entry.shutdownRequested) continue
-    rows.push({ id, ...entry.liveProgress.snapshot(), processing: entry.editingProcessing?.current ?? null })
+    rows.push({ id, ...entry.liveProgress.snapshot(), processing: currentEditingProcessing(entry) })
     if (rows.length === 2) break
   }
   return rows
@@ -1769,6 +1794,7 @@ async function executeDownloadJobAttempt(jobId, options) {
 
   // Generate unique execution ownership token
   const executionToken = Symbol(`execution_${jobId}`)
+  const executionSettled = Promise.withResolvers()
 
   let cancelPersistedResolver
   const cancelPersistedPromise = new Promise((resolve) => {
@@ -1804,6 +1830,7 @@ async function executeDownloadJobAttempt(jobId, options) {
     pauseRequested: false,
     childProcess: null,
     managedByJobExecutor: true,
+    executionSettled: executionSettled.promise,
     cancelPersistedPromise,
     markCancelPersisted: settleCancel,
     pausePersistedPromise,
@@ -1819,6 +1846,7 @@ async function executeDownloadJobAttempt(jobId, options) {
     if (currentEntry?.executionToken === executionToken) {
       activeDownloadProcesses.delete(jobId)
     }
+    executionSettled.resolve()
   }
 
   let claimedJob = null
@@ -1869,9 +1897,9 @@ async function executeDownloadJobAttempt(jobId, options) {
   startupEntry.liveProgress = live
   const timeStage = (stage, action) => timeEditingStage(timingObserver, stage, action)
   if (editing) startupEntry.editingProcessing = { current: null }
-  const reportEditingStage = (stage, percent = null) => {
+  const reportEditingStage = (stage, percent = null, eta = null) => {
     if (activeDownloadProcesses.get(jobId)?.executionToken === startupEntry.executionToken) {
-      startupEntry.editingProcessing.current = { stage, percent }
+      startupEntry.editingProcessing.current = { stage, percent, eta, updatedAt: performance.now() }
     }
   }
   const outputProfile = { videoDownloadMode: claimedJob.video_download_mode, quality: claimedJob.quality }
@@ -2497,6 +2525,9 @@ async function executeDownloadJobAttempt(jobId, options) {
       if (!source || source.path.toLowerCase() !== finalFilePath.toLowerCase()) {
         throw new DownloadError(DOWNLOAD_ERROR_CODES.EDITING_PROFILE_UNAVAILABLE)
       }
+      // A verified job-owned acquisition remains available when a local probe or
+      // processing step fails. Explicit cancellation still owns forced cleanup.
+      editingSourceRetained = true
       const converted = await convertEditingSource(
         {
           source,
@@ -2508,7 +2539,6 @@ async function executeDownloadJobAttempt(jobId, options) {
         {
           probe: (file) => probeFinalMedia(file, true),
           preflight: async (sourceBytes) => {
-            editingSourceRetained = true
             const disk = await checkDownloadDiskSpace({
               downloadPath: execution.downloadPath,
               estimatedRequiredBytes: sourceBytes * 2
@@ -2518,6 +2548,7 @@ async function executeDownloadJobAttempt(jobId, options) {
           assertActive: checkEditingInterruption,
           onStage: reportEditingStage,
           onTiming: timingObserver,
+          threadBudget: editingThreadBudget(availableParallelism(), activeDownloadProcesses.size),
           run: async (args, onProgress) => {
             const executablePath = await requireEditingExecutable(
               await resolveFFmpegPath(), DOWNLOAD_ERROR_CODES.FFMPEG_NOT_FOUND
@@ -3097,6 +3128,7 @@ async function executeDownloadJobAttempt(jobId, options) {
       }
       activeDownloadProcesses.delete(jobId)
     }
+    executionSettled.resolve()
   }
 }
 

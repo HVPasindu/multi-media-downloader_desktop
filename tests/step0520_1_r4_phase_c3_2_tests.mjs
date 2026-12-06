@@ -15,6 +15,7 @@ import { registerHooks } from 'node:module'
 import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { Sequelize } from 'sequelize'
 import { describeTransfer } from '../src/main/backend/coreModules/downloadOptimization/transferPolicy.js'
@@ -46,7 +47,7 @@ import {
 
 const execFileAsync = promisify(execFile)
 const scope = process.env.APPLAN2_C3_WORKSPACE || 'STEP_0520_1_R4_PHASE_C3_2_RECOVERY_RELIABILITY_TEST_WORKSPACE'
-assert.match(scope, /^STEP_0520_1_R4_PHASE_C3_[23]_[A-Z_]+_TEST_WORKSPACE$/)
+assert.match(scope, /^STEP_0520_1_R4_PHASE_(?:C3_[23]|D)_[A-Z_]+_TEST_WORKSPACE$/)
 const root = resolve('dist-store', scope)
 const fixture = join(root, 'media', 'compatible-avc [job-26].mp4')
 const tools = Object.fromEntries(
@@ -56,6 +57,7 @@ const tools = Object.fromEntries(
   ])
 )
 const mode = process.argv[2]
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 
 async function runUiAndAppearanceVerification() {
   const { default: test } = await import('node:test')
@@ -168,7 +170,7 @@ async function runUiAndAppearanceVerification() {
       stalled: false,
       processing: null
     }
-    const processingSnapshot = {
+    let processingSnapshot = {
       id: 206,
       attempt: 1,
       sequence: 1,
@@ -182,7 +184,7 @@ async function runUiAndAppearanceVerification() {
       eta: null,
       age: 0,
       stalled: false,
-      processing: { stage: 'converting_video', percent: 65 }
+      processing: { stage: 'converting_video', percent: 65, eta: 8 }
     }
 
     const viewJobs = [
@@ -198,6 +200,8 @@ async function runUiAndAppearanceVerification() {
       ['Downloads Manager', DownloadsPage]
     ]) {
       snapshot = { ...snapshot, sequence: 1, bytes: 6000, percent: 60, speed: null, eta: null }
+      processingSnapshot = { ...processingSnapshot, sequence: 1,
+        processing: { stage: 'converting_video', percent: 65, eta: 8 } }
       const bridge = createMockWindowApi({
         jobs: label === 'Recent Downloads' ? viewJobs : [...viewJobs, ambiguousPaused]
       })
@@ -230,6 +234,10 @@ async function runUiAndAppearanceVerification() {
           container.querySelector('progress.download-progress-bar[aria-label="Converting video"]')
         )
         assert.equal(convMeter.value, 65)
+        assert.match(convMeter.parentElement.textContent, /~8 seconds remaining in processing/)
+        processingSnapshot = { ...processingSnapshot, sequence: 2,
+          processing: { stage: 'converting_video', percent: 65 } }
+        await waitForDom(env, () => !/remaining in processing/.test(convMeter.parentElement.textContent))
 
         const textSnapshotBefore = container.textContent
         assert.match(textSnapshotBefore, /26\.7%/)
@@ -357,7 +365,7 @@ async function runUiAndAppearanceVerification() {
   }
 }
 
-async function createManagedEnv(workspace) {
+export async function createManagedEnv(workspace, { verifyPartial } = {}) {
   await mkdir(workspace, { recursive: true })
   const storage = join(workspace, 'isolated.sqlite')
   const sequelize = new Sequelize({ dialect: 'sqlite', storage, logging: false })
@@ -371,7 +379,9 @@ async function createManagedEnv(workspace) {
     isOnline: true,
     spawn: null,
     probe: null,
-    failure: null
+    failure: null,
+    gracefullyInterrupt: null,
+    verifyPartial
   }
   globalThis.c32Managed = runtime
   const stub = {
@@ -386,7 +396,9 @@ async function createManagedEnv(workspace) {
         resolveJavaScriptRuntimeOption=()=>'node',resolveFFmpegLocationDirectory=()=>null`,
     './processInterruptionService.js':
       'export const resolveCtrlBreakHelperPath=()=>"process-double";' +
-      'export async function gracefullyInterruptProcess(entry){entry.childProcess.emit("close",1,"SIGTERM");return {success:true}};' +
+      'export async function gracefullyInterruptProcess(entry){' +
+      'const interrupt=globalThis.c32Managed.gracefullyInterrupt;' +
+      'if(interrupt) return interrupt(entry);entry.childProcess.emit("close",1,"SIGTERM");return {success:true}};' +
       'export async function terminateProcessTree(entry){entry?.childProcess?.emit("close",1,"SIGTERM");return {success:true}}',
     electron: 'export const app={}; export const net={};'
   }
@@ -396,6 +408,14 @@ async function createManagedEnv(workspace) {
     "execFile[Symbol.for('nodejs.util.promisify.custom')]=(...args)=>r.probe(...args)"
   const hooks = registerHooks({
     resolve(id, ctx, next) {
+      const overrideVerification = verifyPartial && id === './downloadCleanupService.js' &&
+        ctx.parentURL?.endsWith('/downloadService.js')
+      if (overrideVerification) {
+        const actual = new URL('../src/main/backend/services/downloadCleanupService.js', import.meta.url)
+        const source = 'export * from ' + JSON.stringify(actual.href) +
+          '; export const verifyJobPartialDownload=async (...args)=>globalThis.c32Managed.verifyPartial(...args)'
+        return { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true }
+      }
       const source =
         id === 'node:child_process' && ctx.parentURL?.endsWith('/downloadService.js')
           ? childShim
@@ -757,13 +777,13 @@ async function runCrashChild(subcmd, dbDir, arg) {
   }
 }
 
-if (mode === '--ui') {
+if (isMain && mode === '--ui') {
   await runUiAndAppearanceVerification()
   process.exit(0)
-} else if (mode === '--child') {
+} else if (isMain && mode === '--child') {
   await runCrashChild(process.argv[3], process.argv[4], process.argv[5])
   process.exit(0)
-} else {
+} else if (isMain) {
   const { default: test } = await import('node:test')
 
   // --------------------------------------------------------------------------
