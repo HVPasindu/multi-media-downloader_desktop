@@ -5,7 +5,6 @@ import {
   markDownloadJobFailed,
   SUPPORTED_MP3_BITRATES
 } from '../services/downloadService.js'
-import { getRetainedTransfer } from '../coreModules/liveProgress/transferContinuity.js'
 
 export function getActiveDownloadProgressController(_req, res) {
   return res.status(200).json({ success: true, data: listActiveDownloadProgress() })
@@ -51,9 +50,7 @@ function readVideoMode(outputFormat, mode, res) {
 
 function withTransferPresentation(job) {
   const processing = getEditingProcessing(job)
-  const retainedTransfer = getRetainedTransfer(job)
-  if (!processing && !retainedTransfer) return job
-  return { ...job, ...(processing ? { processing } : {}), ...(retainedTransfer ? { retainedTransfer } : {}) }
+  return processing ? { ...job, processing } : job
 }
 
 export async function createDownloadJobController(req, res, next) {

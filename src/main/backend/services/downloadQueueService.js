@@ -19,6 +19,7 @@ import {
 import { withJobOperationLock } from './downloadJobOperationLock.js'
 import { canResumeEditingLocally } from './videoCompatibility/editingMedia.js'
 import { isEditingJob } from './videoCompatibility/videoDownloadMode.js'
+import { hasChangedTransferDestination, readTransferCheckpoint, reconcileTransferCheckpoint } from '../coreModules/liveProgress/transferContinuity.js'
 
 // Maximum number of download jobs running at once
 const MAX_CONCURRENT_DOWNLOADS = 2
@@ -745,6 +746,7 @@ export async function resumeDownloadJob(jobId, options = {}) {
 
     // Validate saved partial checkpoint if job has progress (Fix 04)
     let reconciledBytes = job.downloaded_bytes || 0
+    let transfer_checkpoint
     let downloadPath = null
     try {
       downloadPath = await resolveValidatedDownloadPath(AppSetting)
@@ -752,24 +754,26 @@ export async function resumeDownloadJob(jobId, options = {}) {
       downloadPath = null
     }
 
-    if (!localEditingWork && (job.downloaded_bytes > 0 || job.progress > 0)) {
-      if (!downloadPath) {
+    const savedBytes = Math.max(job.downloaded_bytes || 0, readTransferCheckpoint(job)?.bytes ?? 0)
+    if (!localEditingWork && (savedBytes > 0 || job.progress > 0)) {
+      if (!downloadPath || hasChangedTransferDestination(job, downloadPath)) {
         return {
           outcome: 'checkpoint_invalid',
           status: 'paused',
-          message: 'Cannot resume: download folder path cannot be resolved'
+          message: 'Cannot resume: the retained download folder is unavailable or has changed'
         }
       }
 
       let isResumable = false
       try {
         const partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
-          savedDownloadedBytes: job.downloaded_bytes,
+          savedDownloadedBytes: savedBytes,
           savedProgress: job.progress
         })
         isResumable = isPartialDownloadResumable(partialResult)
         if (isResumable && partialResult.reconciledBytes > 0) {
           reconciledBytes = partialResult.reconciledBytes
+          transfer_checkpoint = reconcileTransferCheckpoint(job, downloadPath, partialResult)
         }
       } catch {
         isResumable = false
@@ -795,6 +799,7 @@ export async function resumeDownloadJob(jobId, options = {}) {
     if (reconciledBytes > 0) {
       updatePayload.downloaded_bytes = reconciledBytes
     }
+    if (transfer_checkpoint !== undefined) updatePayload.transfer_checkpoint = transfer_checkpoint
 
     const [updatedCount] = await DownloadJob.update(updatePayload, {
       where: {

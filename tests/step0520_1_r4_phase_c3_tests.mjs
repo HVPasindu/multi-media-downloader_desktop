@@ -7,7 +7,7 @@ import { Sequelize } from 'sequelize'
 import { runMigrations } from '../src/main/backend/migrations/index.js'
 import { initializeModels } from '../src/main/backend/models/index.js'
 import {
-  checkRetainedSelection, getRetainedTransfer, rememberRetainedTransfer
+  captureTransferCheckpoint, checkRetainedSelection, getRetainedTransfer, reconcileTransferCheckpoint
 } from '../src/main/backend/coreModules/liveProgress/transferContinuity.js'
 import { createTransferProgress } from '../src/main/backend/coreModules/liveProgress/transferProgress.js'
 import { describeTransfer } from '../src/main/backend/coreModules/downloadOptimization/transferPolicy.js'
@@ -45,12 +45,14 @@ test.after(async () => {
 })
 
 test('C3-PERSIST matching selected split plan restores the denominator without counting retained bytes as new speed', () => {
-  const job = { id: 999, status: 'paused', downloaded_bytes: 49452614 }
+  const job = { id: 999, media_id: 9, status: 'paused', output_format: 'mp4',
+    video_download_mode: 'original', quality: '720p', downloaded_bytes: 49452614 }
   const transfer = describeTransfer({ video: { formatId: 'v', fileSize: 608013000, protocol: 'https' },
     audio: { formatId: 'a', fileSize: 38538962, protocol: 'https' } })
   const execution = { transfer, downloadPath: workspace }
-  rememberRetainedTransfer(job.id, execution, job.downloaded_bytes, { total: 646551962, confidence: 'exact', attempt: 1 })
-  assert.deepEqual(getRetainedTransfer(job), { bytes: 49452614, total: 646551962, confidence: 'exact', attempt: 1 })
+  job.transfer_checkpoint = captureTransferCheckpoint(job, execution, { bytes: 49452614, total: 646551962 })
+  job.transfer_checkpoint = reconcileTransferCheckpoint(job, workspace, { isResumable: true, reconciledBytes: 49452614 })
+  assert.deepEqual(getRetainedTransfer(job), { bytes: 49452614, total: 646551962, confidence: 'exact' })
   assert.equal(getRetainedTransfer({ ...job, status: 'cancelled' }), null)
   assert.equal(getRetainedTransfer({ ...job, downloaded_bytes: 0 }), null)
   assert.equal(checkRetainedSelection(job, execution), 'matching')

@@ -9,6 +9,7 @@ import {
 import { enqueueDownloadJob, getQueueStatus } from './downloadQueueService.js'
 import { checkNetworkConnectivity } from './networkRecoveryService.js'
 import { canResumeEditingLocally } from './videoCompatibility/editingMedia.js'
+import { hasChangedTransferDestination, readTransferCheckpoint, reconcileTransferCheckpoint, withholdTransferCheckpoint } from '../coreModules/liveProgress/transferContinuity.js'
 
 // In-memory set to guarantee strict idempotency within the session
 const sessionRecoveredJobIds = new Set()
@@ -64,9 +65,10 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
   const incompleteJobs = await sequelize.transaction(async (transaction) => {
     return await DownloadJob.findAll({
       where: {
-        status: {
-          [Op.in]: ['downloading', 'interrupted', 'queued']
-        }
+        [Op.or]: [
+          { status: { [Op.in]: ['downloading', 'interrupted', 'queued'] } },
+          { status: 'paused', transfer_checkpoint: { [Op.ne]: null } }
+        ]
       },
       order: [
         ['createdAt', 'ASC'],
@@ -90,6 +92,21 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
     }
 
     sessionRecoveredJobIds.add(job.id)
+    if (job.status === 'paused') {
+      const partial = downloadPath && !hasChangedTransferDestination(job, downloadPath) &&
+        await verifyJobPartialDownload(job.id, downloadPath, {
+          savedDownloadedBytes: job.downloaded_bytes, savedProgress: job.progress
+        }).catch(() => null)
+      const transfer_checkpoint = reconcileTransferCheckpoint(job, downloadPath, partial)
+      await job.update(transfer_checkpoint
+        ? { transfer_checkpoint, downloaded_bytes: partial.reconciledBytes }
+        : { transfer_checkpoint: withholdTransferCheckpoint(job), downloaded_bytes: 0 })
+      continue
+    }
+    if (downloadPath && hasChangedTransferDestination(job, downloadPath)) {
+      await job.update({ status: 'failed', error_message: 'The download destination changed. Existing partial files were preserved.' })
+      continue
+    }
 
     // Retain complete local editing sources without recalculating transferred bytes.
     // Execution probes the source before using it.
@@ -125,10 +142,11 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
 
       let hasValidPartial = false
       let reconciledBytes = 0
+      let partialResult
 
       if (downloadPath) {
         try {
-          const partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
+          partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
             savedDownloadedBytes: job.downloaded_bytes,
             savedProgress: job.progress
           })
@@ -147,6 +165,7 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
       }
       if (hasValidPartial) {
         updatePayload.downloaded_bytes = reconciledBytes
+        updatePayload.transfer_checkpoint = reconcileTransferCheckpoint(job, downloadPath, partialResult)
       } else {
         // Offline startup can withhold unverified counts without touching
         // artifacts. The existing online recovery path handles unusable data.
@@ -154,6 +173,7 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
         updatePayload.downloaded_bytes = 0
         updatePayload.total_bytes = null
         updatePayload.total_bytes_is_estimate = false
+        updatePayload.transfer_checkpoint = withholdTransferCheckpoint(job)
       }
 
       const originalStatus = job.status
@@ -183,10 +203,11 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
 
       let hasValidPartial = false
       let reconciledBytes = 0
+      let partialResult
 
       if (downloadPath) {
         try {
-          const partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
+          partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
             savedDownloadedBytes: job.downloaded_bytes,
             savedProgress: job.progress
           })
@@ -204,12 +225,17 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
         await job.update({
           status: 'queued',
           downloaded_bytes: reconciledBytes,
+          transfer_checkpoint: reconcileTransferCheckpoint(job, downloadPath, partialResult),
           error_message: null
         })
         console.log(
           `[recovery] Resumable job ${job.id} preserved (progress: ${job.progress}%, bytes: ${reconciledBytes})`
         )
       } else {
+        if (readTransferCheckpoint(job)?.bytes > 0) {
+          await job.update({ status: 'failed', error_message: 'Retained transfer data could not be verified. Existing partial files were preserved.' })
+          continue
+        }
         // No valid partial download: safely clean unusable fragments and restart from 0 with same Job ID
         let cleanupFailed = false
         let cleanupErrorMsg = null
@@ -243,6 +269,7 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
           downloaded_bytes: 0,
           total_bytes: null,
           total_bytes_is_estimate: false,
+          transfer_checkpoint: null,
           error_message: null
         })
         console.log(`[recovery] Unverified job ${job.id} reset to zero for fresh restart`)

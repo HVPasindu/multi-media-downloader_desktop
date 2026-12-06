@@ -628,9 +628,8 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
       assert.equal(durable.downloaded_bytes, 4000)
       assert.equal(durable.total_bytes, 45000)
       const displayed = (await invoke(controller.listDownloadJobsController, null, { query: {} })).data.data.find((row) => row.id === job.id)
-      assert.ok(Number.isSafeInteger(displayed.retainedTransfer.attempt))
-      assert.deepEqual(displayed.retainedTransfer, { bytes: 4000, total: 45000, confidence: 'exact',
-        attempt: displayed.retainedTransfer.attempt })
+      assert.deepEqual(displayed.retainedTransfer, { bytes: 4000, total: 45000, confidence: 'exact' })
+      assert.equal(Object.hasOwn(displayed, 'transfer_checkpoint'), false)
       assert.equal((await stat(partial)).size, 4000)
       const queued = []
       const resumeRequested = performance.now()

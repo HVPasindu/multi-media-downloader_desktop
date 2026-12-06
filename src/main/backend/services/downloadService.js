@@ -55,7 +55,7 @@ import { createTransferProgress, readProgressFormatId, isByteCount } from '../co
 import { createLineReader } from '../coreModules/liveProgress/lineReader.js'
 import { createProgressCheckpoint } from '../coreModules/liveProgress/progressCheckpoint.js'
 import {
-  checkRetainedSelection, forgetRetainedTransfer, getRetainedTransfer, rememberRetainedTransfer
+  captureTransferCheckpoint, checkRetainedSelection, readTransferCheckpoint, reconcileTransferCheckpoint
 } from '../coreModules/liveProgress/transferContinuity.js'
 import {
   convertEditingSource,
@@ -800,6 +800,7 @@ export async function markDownloadJobCompleted(jobId, transaction = null) {
     {
       status: 'completed',
       progress: 100,
+      transfer_checkpoint: null,
       error_message: null
     },
     {
@@ -1864,7 +1865,6 @@ async function executeDownloadJobAttempt(jobId, options) {
     if (Number.isFinite(options.requestAt)) timingObserver('request_to_queue', options.queuedAt - options.requestAt)
   }
   const live = createTransferProgress(claimedJob.downloaded_bytes)
-  if (!(claimedJob.downloaded_bytes > 0)) forgetRetainedTransfer(jobId)
   startupEntry.liveProgress = live
   const timeStage = (stage, action) => timeEditingStage(timingObserver, stage, action)
   if (editing) startupEntry.editingProcessing = { current: null }
@@ -1974,7 +1974,10 @@ async function executeDownloadJobAttempt(jobId, options) {
     lastBytesWriteAt = now
 
     // Preserve the existing ordered database queue
-    checkpoint.schedule({ bytes: [downloadedBytes, currentTotalBytes, currentTotalIsEstimate, true] })
+    const durable = selectedForTransfer ? captureTransferCheckpoint(claimedJob, execution, {
+      bytes: downloadedBytes, total: currentTotalBytes, streams: live.streamSizes()
+    }) : undefined
+    checkpoint.schedule({ bytes: [downloadedBytes, currentTotalBytes, currentTotalIsEstimate, true, durable] })
   }
   startupEntry.flushForShutdown = async () => {
     scheduleDownloadedBytes(latestObservedBytes, true, latestObservedTotalBytes, latestObservedTotalIsEstimate)
@@ -1982,12 +1985,19 @@ async function executeDownloadJobAttempt(jobId, options) {
     if (progressWriteError) throw new DownloadError(DOWNLOAD_ERROR_CODES.DATABASE_ERROR)
   }
   let selectedForTransfer = false
-  const retainedFields = (bytes) => {
-    const evidence = selectedForTransfer ? live.checkpoint()
-      : getRetainedTransfer({ id: jobId, status: 'paused', downloaded_bytes: bytes })
-    const total = bytes > 0 && evidence?.total >= bytes ? evidence.total : null
-    return { downloaded_bytes: bytes, total_bytes: total,
-      total_bytes_is_estimate: total !== null && evidence.confidence === 'estimated' }
+  const retainedFields = (bytes, partial, downloadPath) => {
+    const current = live.checkpoint()
+    const raw = selectedForTransfer ? captureTransferCheckpoint(claimedJob, execution, {
+      ...current, bytes, streams: live.streamSizes()
+    }) : claimedJob.transfer_checkpoint
+    const job = { id: jobId, media_id: claimedJob.media_id, output_format: claimedJob.output_format,
+      video_download_mode: claimedJob.video_download_mode, quality: claimedJob.quality,
+      audio_bitrate_kbps: claimedJob.audio_bitrate_kbps, transfer_checkpoint: raw }
+    const transfer_checkpoint = bytes > 0 ? reconcileTransferCheckpoint(job, downloadPath, partial) : null
+    const verified = readTransferCheckpoint({ ...job, transfer_checkpoint })
+    const total = verified?.complete ? verified.streams.reduce((n, s) => n + s.size, 0) : null
+    return { downloaded_bytes: bytes, total_bytes: total, transfer_checkpoint,
+      total_bytes_is_estimate: total !== null && verified.streams.some((s) => s.confidence === 'estimated') }
   }
 
   let executionErrorPersisted = false
@@ -2287,8 +2297,48 @@ async function executeDownloadJobAttempt(jobId, options) {
       throw new DownloadError(DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE,
         'The selected source or destination changed. Existing partial files were preserved.')
     }
-    live.select(execution.transfer, { matchingRetainedPlan: retainedSelection === 'matching' })
+    let saved = readTransferCheckpoint(claimedJob)
+    if (!execution.editingSource && saved?.bytes > 0) {
+      preserveConflictingPartial = true
+      const partial = await timeStage('retained_partial_verification', () =>
+        verifyJobPartialDownload(jobId, execution.downloadPath, {
+          savedDownloadedBytes: Math.max(claimedJob.downloaded_bytes || 0, saved.bytes),
+          savedProgress: claimedJob.progress
+        }))
+      const restored = reconcileTransferCheckpoint(claimedJob, execution.downloadPath, partial)
+      if (!restored || partial.reconciledBytes !== claimedJob.downloaded_bytes) {
+        throw new DownloadError(DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED,
+          'Retained transfer data changed before launch. Existing partial files were preserved.')
+      }
+      saved = readTransferCheckpoint({ id: claimedJob.id, media_id: claimedJob.media_id,
+        output_format: claimedJob.output_format, video_download_mode: claimedJob.video_download_mode,
+        quality: claimedJob.quality, audio_bitrate_kbps: claimedJob.audio_bitrate_kbps, transfer_checkpoint: restored })
+      preserveConflictingPartial = false
+    }
+    const retainedStreams = retainedSelection === 'matching' ? saved.streams : []
+    const transferPlan = retainedStreams.length ? { ...execution.transfer,
+      streams: execution.transfer.streams.map((stream, i) => {
+        const prior = retainedStreams[i]
+        return stream.size?.confidence === 'exact' || prior.size === null ||
+          (stream.size?.bytes && prior.confidence !== 'exact') ? stream
+          : { ...stream, size: { bytes: prior.size, confidence: prior.confidence } }
+      }) } : execution.transfer
+    live.select(transferPlan, { matchingRetainedPlan: retainedSelection === 'matching', retainedStreams })
     selectedForTransfer = Boolean(execution.transfer)
+    // Keep a verified retained projection available until the new attempt has
+    // evidence to replace it. Fresh work still durably records the chosen plan.
+    if (selectedForTransfer && !saved?.verified) {
+      const evidence = live.checkpoint()
+      scheduleDownloadedBytes(evidence.bytes, true, evidence.total, evidence.confidence === 'estimated')
+      await flushProgress()
+      if (progressWriteError) {
+        preserveConflictingPartial = Boolean(saved?.bytes)
+        throw progressWriteError
+      }
+    }
+    if (startupEntry.shutdownRequested) throw new DownloadInterruptedError('Interrupted before acquisition launch.')
+    if (startupEntry.cancelRequested) throw new DownloadCancelledError('Cancelled before acquisition launch.')
+    if (startupEntry.pauseRequested) throw new DownloadPausedError('Paused before acquisition launch.')
     let transferEnded = false
     let sawTransferEvent = false
     const streamTracker = createMultiStreamProgressTracker((event, id) => {
@@ -2635,12 +2685,13 @@ async function executeDownloadJobAttempt(jobId, options) {
         const currentProgress = latestJob.progress || 0
 
         let hasValidPartial = false
+        let partialResult
         let reconciledBytes = currentBytes
         let partialInspectionError = null
 
         if (cleanPath && (currentProgress > 0 || currentBytes > 0)) {
           try {
-            const partialResult = await verifyJobPartialDownload(jobId, cleanPath, {
+            partialResult = await verifyJobPartialDownload(jobId, cleanPath, {
               savedDownloadedBytes: currentBytes,
               savedProgress: currentProgress
             })
@@ -2690,14 +2741,13 @@ async function executeDownloadJobAttempt(jobId, options) {
           status: 'paused',
           error_message: null
         }
-        Object.assign(updatePayload, retainedFields(reconciledBytes))
+        Object.assign(updatePayload, retainedFields(reconciledBytes, partialResult, cleanPath))
         const [updated] = await DownloadJob.update(updatePayload, {
           where: {
             id: jobId, status: 'downloading'
           }
         })
         if (updated !== 1) throw new DownloadError(DOWNLOAD_ERROR_CODES.DATABASE_ERROR)
-        if (selectedForTransfer) rememberRetainedTransfer(jobId, execution, reconciledBytes, live.checkpoint())
         clearJobRetryState(jobId)
         console.log(
           `[download] Job ${jobId} safely transitioned to 'paused' (verified bytes: ${reconciledBytes})`
@@ -2771,8 +2821,9 @@ async function executeDownloadJobAttempt(jobId, options) {
 
         let hasValidPartial = false
         let reconciledBytes = 0
+        let partialResult
         try {
-          const partialResult = await verifyJobPartialDownload(jobId, cleanPath, {
+          partialResult = await verifyJobPartialDownload(jobId, cleanPath, {
             savedDownloadedBytes: currentBytes,
             savedProgress: currentProgress
           })
@@ -2790,7 +2841,7 @@ async function executeDownloadJobAttempt(jobId, options) {
         }
 
         if (hasValidPartial) {
-          Object.assign(updatePayload, retainedFields(reconciledBytes))
+          Object.assign(updatePayload, retainedFields(reconciledBytes, partialResult, cleanPath))
         } else {
           let cleanupFailed = false
           let cleanupErrorMsg = null
@@ -2827,7 +2878,6 @@ async function executeDownloadJobAttempt(jobId, options) {
         })
 
         if (interruptedUpdatedCount === 1 && updatePayload.status === 'interrupted') {
-          if (selectedForTransfer) rememberRetainedTransfer(jobId, execution, updatePayload.downloaded_bytes, live.checkpoint())
           scheduleJobRetry(jobId)
         }
       } catch (statusError) {
@@ -2911,6 +2961,7 @@ async function executeDownloadJobAttempt(jobId, options) {
             downloaded_bytes: 0,
             total_bytes: null,
             total_bytes_is_estimate: false,
+            transfer_checkpoint: null,
             error_message: null
           },
           {
@@ -3295,7 +3346,8 @@ export async function updateDownloadJobDownloadedBytes(
   downloadedBytes,
   totalBytes = null,
   totalBytesIsEstimate = false,
-  authoritativeTotal = false
+  authoritativeTotal = false,
+  transferCheckpoint
 ) {
   // Validate incoming values
   if (!Number.isSafeInteger(jobId) || jobId <= 0) {
@@ -3311,6 +3363,7 @@ export async function updateDownloadJobDownloadedBytes(
   const updateFields = {
     downloaded_bytes: downloadedBytes
   }
+  if (transferCheckpoint !== undefined) updateFields.transfer_checkpoint = transferCheckpoint
 
   if (Number.isFinite(totalBytes) && totalBytes > 0) {
     updateFields.total_bytes = totalBytes
@@ -3343,6 +3396,10 @@ export async function updateDownloadJobDownloadedBytes(
         whereConditions.push({ total_bytes_is_estimate: { [Op.ne]: Boolean(totalBytesIsEstimate) } })
       } else if (authoritativeTotal) {
         whereConditions.push({ total_bytes: { [Op.ne]: null } })
+      }
+      if (transferCheckpoint === null) whereConditions.push({ transfer_checkpoint: { [Op.ne]: null } })
+      else if (transferCheckpoint !== undefined) {
+        whereConditions.push({ transfer_checkpoint: null }, { transfer_checkpoint: { [Op.ne]: transferCheckpoint } })
       }
 
       const [updatedCount] = await DownloadJob.update(updateFields, {

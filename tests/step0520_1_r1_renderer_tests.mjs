@@ -222,10 +222,14 @@ test('C1-THEME both actual pages use the active appearance variables for all met
   const pausedBytes = Math.round(47.2 * 1048576)
   const pausedTotal = Math.round(616.6 * 1048576)
   const paused = { ...active, id: 90, status: 'paused', progress: 0, downloaded_bytes: pausedBytes,
-    total_bytes: pausedTotal, retainedTransfer: { bytes: pausedBytes, total: pausedTotal, confidence: 'exact', attempt: 8 } }
+    total_bytes: pausedTotal, retainedTransfer: { bytes: pausedBytes, total: pausedTotal, confidence: 'exact' } }
   const obsolete = { attempt: 8, stage: 'downloading', total: pausedTotal, bytes: pausedBytes + 100, speed: 9000, eta: 11 }
   assert.equal(withLiveProgress(normalizeDownloadJob(paused), obsolete).live.stage, 'paused')
-  assert.equal(withLiveProgress(normalizeDownloadJob({ ...paused, status: 'downloading' }), obsolete).live.stage, 'restoring')
+  const legacy = { ...paused, retainedTransfer: { ...paused.retainedTransfer, attempt: 8 } }
+  assert.equal(withLiveProgress(normalizeDownloadJob({ ...legacy, status: 'downloading' }), obsolete).live.stage, 'restoring')
+  const waiting = withLiveProgress(normalizeDownloadJob({ ...paused, status: 'interrupted' }), obsolete).live
+  assert.deepEqual({ stage: waiting.stage, percent: waiting.percent, eta: waiting.eta },
+    { stage: 'interrupted', percent: 7.7, eta: undefined })
   assert.equal(withLiveProgress(normalizeDownloadJob({ ...paused, status: 'interrupted', retainedTransfer: null }), obsolete)
     .live.total, null)
   const frozen = { id: 88, attempt: 10, sequence: 1, stage: 'downloading', bytes: active.downloaded_bytes,

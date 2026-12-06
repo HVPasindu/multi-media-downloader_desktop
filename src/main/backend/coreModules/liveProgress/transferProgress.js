@@ -73,15 +73,16 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
 
   publish(now(), true)
   return {
-    select(transfer, { matchingRetainedPlan = false } = {}) {
+    select(transfer, { matchingRetainedPlan = false, retainedStreams = [] } = {}) {
       retainedPlanMatches = offset > 0 && matchingRetainedPlan
       const streams = (transfer?.streams ?? []).slice(0, 2)
       const ids = new Set(streams.map(({ id }) => id))
       identityConflict = streams.some(({ id, identityAmbiguous }) =>
         identityAmbiguous || (id != null && (typeof id !== 'string' || !SAFE_ID.test(id)))) ||
         (streams.length > 1 && (ids.size !== streams.length || ids.has(null) || ids.has(undefined)))
-      records = streams.map(({ id, size }) => ({
-        id, bytes: 0, total: size?.bytes, exact: size?.confidence === 'exact', seen: false, done: false
+      records = streams.map(({ id, size }, i) => ({
+        id, bytes: retainedPlanMatches ? retainedStreams[i]?.retained ?? 0 : 0,
+        total: size?.bytes, exact: size?.confidence === 'exact', seen: false, done: false
       }))
       publish(now(), true)
     },
@@ -103,6 +104,7 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
       } else if (record.done) {
         return false
       } else if (event.downloaded_bytes < record.bytes) {
+        if (!record.seen) return false
         identityConflict = true
       } else {
         const aggregate = records.reduce((sum, r) => sum + (r === record ? event.downloaded_bytes : r.bytes), 0)
@@ -160,6 +162,9 @@ export function createTransferProgress(retainedOffset = 0, now = () => performan
     },
     setStage,
     checkpoint,
+    streamSizes: () => records.map(({ id, total, exact }) => ({
+      id, bytes: total ?? null, confidence: total == null ? 'unknown' : exact ? 'exact' : 'estimated'
+    })),
     firstBytesAt: () => firstBytesAt,
     lastBytesAt: () => lastBytesAt,
     snapshot() {

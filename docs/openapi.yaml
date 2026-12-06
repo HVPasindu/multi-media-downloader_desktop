@@ -724,13 +724,13 @@ components:
 
     RetainedTransfer:
       type: object
-      description: Same-session verified retained transfer evidence for a recoverable job.
-      required: [bytes, total, confidence, attempt]
+      description: Locally verified durable retained transfer evidence for a recoverable job.
+      required: [bytes, total, confidence]
       properties:
         bytes: { type: integer, minimum: 1 }
         total: { type: [integer, 'null'], minimum: 1 }
         confidence: { type: string, enum: [exact, estimated, unknown] }
-        attempt: { type: integer, minimum: 1, description: Prior attempt for display ordering only }
+        attempt: { type: integer, minimum: 1, description: Optional legacy same-session ordering hint }
 
     JobDetailsResponse:
       type: object
