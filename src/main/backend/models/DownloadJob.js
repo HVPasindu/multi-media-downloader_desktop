@@ -1,7 +1,8 @@
 import { DataTypes } from 'sequelize'
+import { getRetainedTransfer } from '../coreModules/liveProgress/transferContinuity.js'
 
 export default function defineDownloadJob(sequelize) {
-  return sequelize.define(
+  const DownloadJob = sequelize.define(
     'DownloadJob',
     {
       id: {
@@ -62,6 +63,10 @@ export default function defineDownloadJob(sequelize) {
         allowNull: false,
         defaultValue: false
       },
+      transfer_checkpoint: {
+        type: DataTypes.TEXT,
+        allowNull: true
+      },
       error_message: {
         type: DataTypes.TEXT
       }
@@ -72,4 +77,12 @@ export default function defineDownloadJob(sequelize) {
       underscored: true
     }
   )
+  const toJSON = DownloadJob.prototype.toJSON
+  DownloadJob.prototype.toJSON = function () {
+    const { transfer_checkpoint, ...job } = toJSON.call(this)
+    const retainedTransfer = getRetainedTransfer(this)
+    if (retainedTransfer) job.retainedTransfer = retainedTransfer
+    return job
+  }
+  return DownloadJob
 }

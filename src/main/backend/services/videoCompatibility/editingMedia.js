@@ -7,6 +7,8 @@ import { getJobTemporaryWorkspacePath } from '../downloadCleanupService.js'
 import { normalizeCodec } from './compatibleFormatSelector.js'
 import { isEditingJob } from './videoDownloadMode.js'
 import { createEditingProgress } from './editingProgress.js'
+import { isDirectEditingMp4 } from '../../coreModules/mediaProcessingOptimization/directEditingMp4.js'
+import { editingSoftwareArgs } from '../../coreModules/mediaProcessingOptimization/encoderPolicy.js'
 
 const AVC_PROFILES = new Set(['baseline', 'constrained baseline', 'main', 'high'])
 const SDR_VALUES = new Set([
@@ -79,17 +81,24 @@ export function editingProbeArgs(filePath) {
   ]
 }
 
-export function editingConversionArgs(source, output, streams, reportProgress = false) {
+export function editingConversionArgs(source, output, streams, reportProgress = false, threadBudget = 4) {
+  const threads = typeof threadBudget === 'number'
+    ? { decoder: threadBudget, encoder: threadBudget, filters: 0 } : threadBudget
   return [
     '-nostdin', '-hide_banner', '-loglevel', 'error', '-xerror', '-n',
     ...(reportProgress ? ['-nostats', '-stats_period', '0.5', '-progress', 'pipe:1'] : []),
-    ...LOCAL_MOV_ARGS, '-threads', '4', '-noautorotate', '-i', source,
+    ...(threads.filters ? ['-filter_threads', String(threads.filters)] : []),
+    ...LOCAL_MOV_ARGS, '-threads', String(threads.decoder), '-noautorotate', '-i', source,
     '-map', '0:' + streams.picture.index, '-map', '0:' + streams.audio.index,
     ...(streams.copyVideo
       ? ['-c:v', 'copy']
-      : ['-c:v', 'libx264', '-preset', 'medium', '-crf', '19', '-pix_fmt', 'yuv420p',
-          '-fps_mode', 'passthrough', '-threads:v', '4']),
-    ...(streams.copyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-profile:a', 'aac_low', '-b:a', '192k']),
+      : editingSoftwareArgs(threads.encoder, streams.copyAudio ? {
+        picture: streams.picture, decoder: threads.decoder, filters: threads.filters
+      } : undefined)),
+    ...(streams.copyAudio ? ['-c:a', 'copy'] : [
+      '-c:a', 'aac', '-profile:a', 'aac_low', '-b:a', '192k',
+      ...(threads.audioEncoder ? ['-threads:a', String(threads.audioEncoder)] : [])
+    ]),
     '-map_metadata', '-1', '-map_chapters', '-1', '-movflags', '+faststart', '-f', 'mp4', output
   ]
 }
@@ -161,57 +170,97 @@ export async function timeEditingStage(observer, stage, action) {
 
 export async function convertEditingSource(
   { source, workspace, downloadPath, height, width },
-  { probe, run, preflight, assertActive, onStage, onTiming }
+  { probe, run, preflight, assertActive, onStage, onTiming, threadBudget, reserveProcessing }
 ) {
   await assertRealPathInsideDirectory(source.path, workspace)
   onStage?.('preparing')
-  const input = await timeEditingStage(onTiming, 'source_probe', () => probe(source.path))
-  const streams = inspectEditingStreams(input, height, width)
-  await timeEditingStage(onTiming, 'disk_preflight', () => preflight(source.bytes))
-  assertActive()
-
-  const temporary = join(workspace, 'editing-' + randomUUID() + '.mp4')
-  await assertRealPathInsideDirectory(temporary, downloadPath)
-  const stage = !streams.copyVideo ? 'converting_video' : !streams.copyAudio ? 'converting_audio' : 'remuxing'
-  onStage?.(stage)
-  const onProgress = onStage && createEditingProgress(input.format.duration, (percent) => onStage(stage, percent))
-  await timeEditingStage(onTiming, stage, () =>
-    run(editingConversionArgs(source.path, temporary, streams, Boolean(onProgress)), onProgress))
-
-  const info = await lstat(temporary, { bigint: true })
-  if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n || info.size === 0n) throw incompatible()
-  await assertRealPathInsideDirectory(temporary, workspace)
-  const destination = join(downloadPath, basename(source.path))
-  await assertRealPathInsideDirectory(destination, downloadPath)
-  const handle = await open(temporary, 'r')
+  const inputHandle = await open(source.path, 'r')
   try {
-    const before = await handle.stat({ bigint: true })
-    if (!sameSnapshot(info, before)) throw incompatible()
-    onStage?.('verifying')
-    await timeEditingStage(onTiming, 'output_probe', async () => {
-      verifyEditingOutput(await probe(temporary), height, streams.picture.width)
-    })
-    if (!sameSnapshot(before, await lstat(temporary, { bigint: true }))) throw incompatible()
-    onStage?.('saving')
+    const inputInfo = await inputHandle.stat({ bigint: true })
+    const unchangedInput = async () => {
+      if (inputInfo.nlink !== 1n || inputInfo.size !== BigInt(source.bytes) ||
+          !sameSnapshot(inputInfo, await lstat(source.path, { bigint: true }))) throw incompatible()
+    }
+    await unchangedInput()
+    const input = await timeEditingStage(onTiming, 'source_probe', () => probe(source.path))
+    const streams = inspectEditingStreams(input, height, width)
+    const direct = await timeEditingStage(onTiming, 'processing_plan', () =>
+      isDirectEditingMp4(inputHandle, source.bytes, input, streams))
+    await unchangedInput()
     assertActive()
-    // Publish a verified file in a single no-overwrite operation on the same volume.
+    const destination = join(downloadPath, basename(source.path))
+    await assertRealPathInsideDirectory(destination, downloadPath)
+
+    const publish = async (candidate, handle, before) => {
+      if (!sameSnapshot(before, await lstat(candidate, { bigint: true }))) throw incompatible()
+      onStage?.('saving')
+      assertActive()
+      try {
+        await timeEditingStage(onTiming, 'publication', () => link(candidate, destination))
+      } catch (error) {
+        if (error.code === 'EEXIST') throw error
+        throw new DownloadError(DOWNLOAD_ERROR_CODES.EDITING_PUBLICATION_FAILED)
+      }
+      const after = await handle.stat({ bigint: true })
+      const published = await lstat(destination, { bigint: true })
+      if (!sameContents(before, after) || !sameSnapshot(after, published) || published.nlink !== 2n) {
+        throw incompatible()
+      }
+      return {
+        filePath: destination,
+        width: streams.picture.width,
+        verification: { path: destination, height, width: streams.picture.width, info: published }
+      }
+    }
+
+    if (direct) {
+      await timeEditingStage(onTiming, 'disk_preflight', () => preflight(0))
+      onStage?.('verifying')
+      verifyEditingOutput(input, height, streams.picture.width)
+      return await publish(source.path, inputHandle, inputInfo)
+    }
+
+    const temporary = join(workspace, 'editing-' + randomUUID() + '.mp4')
+    await assertRealPathInsideDirectory(temporary, downloadPath)
+    const stage = !streams.copyVideo ? 'converting_video' : !streams.copyAudio ? 'converting_audio' : 'remuxing'
+    const lease = reserveProcessing && await timeEditingStage(onTiming, 'processing_reservation', () =>
+      reserveProcessing({
+        video: !streams.copyVideo,
+        audio: !streams.copyAudio,
+        heavy: (!streams.copyVideo && streams.picture.width * streams.picture.height >= 3840 * 2160) ||
+          source.bytes >= 256 * 1024 * 1024
+      }, () => onStage?.('waiting_for_processing')))
     try {
-      await timeEditingStage(onTiming, 'publication', () => link(temporary, destination))
-    } catch (error) {
-      if (error.code === 'EEXIST') throw error
-      throw new DownloadError(DOWNLOAD_ERROR_CODES.EDITING_PUBLICATION_FAILED)
+      assertActive()
+      if (reserveProcessing && !lease) throw incompatible()
+      await timeEditingStage(onTiming, 'disk_preflight', () => preflight(source.bytes))
+      await unchangedInput()
+      assertActive()
+      onStage?.(stage)
+      const onProgress = onStage && createEditingProgress(input.format.duration, (percent, eta) => onStage(stage, percent, eta))
+      await timeEditingStage(onTiming, stage, () =>
+        run(editingConversionArgs(source.path, temporary, streams, Boolean(onProgress), lease || threadBudget), onProgress))
+    } finally {
+      lease?.release()
     }
-    const after = await handle.stat({ bigint: true })
-    const published = await lstat(destination, { bigint: true })
-    if (!sameContents(before, after) || !sameSnapshot(after, published) || published.nlink !== 2n) {
-      throw incompatible()
-    }
-    return {
-      filePath: destination,
-      width: streams.picture.width,
-      verification: { path: destination, height, width: streams.picture.width, info: published }
+    await unchangedInput()
+
+    const info = await lstat(temporary, { bigint: true })
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n || info.size === 0n) throw incompatible()
+    await assertRealPathInsideDirectory(temporary, workspace)
+    const handle = await open(temporary, 'r')
+    try {
+      const before = await handle.stat({ bigint: true })
+      if (!sameSnapshot(info, before)) throw incompatible()
+      onStage?.('verifying')
+      await timeEditingStage(onTiming, 'output_probe', async () => {
+        verifyEditingOutput(await probe(temporary), height, streams.picture.width)
+      })
+      return await publish(temporary, handle, before)
+    } finally {
+      await handle.close()
     }
   } finally {
-    await handle.close()
+    await inputHandle.close()
   }
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { copyFile, mkdtemp, readdir, stat } from 'node:fs/promises'
+import { copyFile, mkdtemp, readdir, stat, writeFile } from 'node:fs/promises'
 import { registerHooks } from 'node:module'
 import { basename, join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -9,6 +10,7 @@ import { Sequelize } from 'sequelize'
 import { runMigrations } from '../src/main/backend/migrations/index.js'
 import { initializeModels } from '../src/main/backend/models/index.js'
 import { selectEditingFormat } from '../src/main/backend/services/videoCompatibility/compatibleFormatSelector.js'
+import { createProgressCheckpoint } from '../src/main/backend/coreModules/liveProgress/progressCheckpoint.js'
 import { normalizeDownloadJob } from '../src/renderer/src/utils/downloadPresentation.js'
 import { getFriendlyErrorInfo } from '../src/renderer/src/utils/errorPresentation.js'
 import {
@@ -42,6 +44,40 @@ const runtime = {
         if (args[1] === tools['yt-dlp']) {
           const parent = args[args.indexOf('-P') + 1]
           const jobMarker = args[args.indexOf('-o') + 1].match(/\[job-\d+\]/)[0]
+          if (runtime.pauseReady) {
+            const file = join(parent, 'synthetic ' + jobMarker + '.f397.mp4.part')
+            await writeFile(file, Buffer.alloc(4000), { flag: 'wx' })
+            await writeFile(join(parent, 'synthetic ' + jobMarker + '.f397.mp4.ytdl'), '{}', { flag: 'wx' })
+            child.stdout.write('[download] 10% APPLAN2_FORMAT:"397" APPLAN2_PROGRESS:' +
+              JSON.stringify({ status: 'downloading', filename: file, downloaded_bytes: 4000, total_bytes: 30000 }) + '\n')
+            runtime.pauseReady.resolve(file)
+            if (runtime.syntheticDisconnect) child.emit('error', Object.assign(Error('fixture offline'), { code: 'ENETUNREACH' }))
+            return
+          }
+          if (runtime.resumeProof) {
+            const row = (await invoke(controller.getActiveDownloadProgressController)).data.data.find((entry) => entry.id === runtime.resumeProof.id)
+            assert.equal(row.bytes, 4000)
+            assert.equal(row.total, 45000)
+            assert.equal(row.percent, 8.9)
+            assert.equal(row.speed, null)
+            assert.equal(row.eta, null)
+          }
+          if (runtime.diskFull) {
+            child.emit('error', Object.assign(Error('Synthetic disk full'), { code: 'ENOSPC' }))
+            return
+          }
+          if (runtime.rangeFailures > 0) {
+            runtime.rangeFailures--
+            if (runtime.captureRangeChild) {
+              runtime.rangeChild = child
+              const row = (await invoke(controller.getActiveDownloadProgressController)).data.data
+                .find((entry) => entry.id === runtime.rangeJobId)
+              runtime.rangeAttempt = row.attempt
+            }
+            child.stderr.write('ERROR: HTTP Error 416: Requested Range Not Satisfiable\n')
+            child.emit('close', 1, null)
+            return
+          }
           if (runtime.rejectAcquisition) {
             if (runtime.solverWarning) child.stderr.write(runtime.solverWarning)
             child.stderr.write('ERROR: Requested format is not available\n')
@@ -51,15 +87,45 @@ const runtime = {
           const output = join(parent, 'acquired ' + jobMarker + '.mp4')
           await copyFile(av1, output, 1)
           if (runtime.solverWarning) child.stderr.write(runtime.solverWarning)
-          child.stdout.write('[download] 100% APPLAN2_PROGRESS:' + JSON.stringify({
-            status: 'finished', filename: output, downloaded_bytes: 45000, total_bytes: 45000
-          }) + '\n')
-          if (args[args.indexOf('-f') + 1].includes('+')) {
+          const selector = args[args.indexOf('-f') + 1]
+          const id = Number(jobMarker.slice(5, -1))
+          child.stdout.write('[download] 20% APPLAN2_PROGRESS:{invalid json\r\n')
+          const progress = (format, bytes, suffix, status = 'finished', total = bytes) => child.stdout.write('[download] 100% ' +
+            'APPLAN2_FORMAT:' + JSON.stringify(format) + ' APPLAN2_PROGRESS:' + JSON.stringify({
+              status, filename: output + suffix, downloaded_bytes: bytes, total_bytes: total
+            }) + '\n')
+          if (selector.includes('+')) {
+            if (runtime.checkLiveRate) {
+              progress(null, 15, '.video', 'downloading', 30000)
+              progress('397', 10000, '.video', 'downloading', 30000)
+              assert.equal((await invoke(controller.getActiveDownloadProgressController)).data.data
+                .find((row) => row.id === id).total, null)
+              progress('140', 15, '.audio', 'downloading', 15000)
+              const baseline = (await invoke(controller.getActiveDownloadProgressController)).data.data.find((row) => row.id === id)
+              assert.equal(baseline.bytes, 10015)
+              assert.equal(baseline.total, 45000)
+              assert.equal(baseline.speed, null)
+              await new Promise((resolve) => setTimeout(resolve, 300))
+              progress('397', 20000, '.video', 'downloading', 30000)
+              const advancing = (await invoke(controller.getActiveDownloadProgressController)).data.data.find((row) => row.id === id)
+              assert.equal(advancing.attempt, baseline.attempt)
+              assert.ok(advancing.sequence > baseline.sequence)
+              assert.equal(advancing.bytes, 20015)
+              assert.equal(advancing.total, 45000)
+              assert.ok(advancing.speed > 0)
+              assert.equal(advancing.eta, Math.max(1, Math.round(24985 / advancing.speed)))
+            }
+            progress('397', 30000, '.video')
+            const first = await invoke(controller.getActiveDownloadProgressController)
+            const transfer = first.data.data.find((row) => row.id === id)
+            assert.equal(transfer.percent, 66.7)
+            assert.equal(transfer.finished, false)
+            assert.equal(service.getActiveDownloadProcess(id).phase, 'downloading')
+            progress('140', 15000, '.audio')
             child.stdout.write('APPLAN2_POSTPROCESS:{"status":"started","postprocessor":"Merger"}\n')
-            const id = Number(jobMarker.slice(5, -1))
             assert.deepEqual(service.getEditingProcessing({ id, status: 'downloading', output_format: 'mp4',
               video_download_mode: 'editing' }), { stage: 'merging', percent: null })
-          }
+          } else progress(null, 45000, '')
           child.stdout.write('APPLAN2_FINAL_FILE:' + output + '\n')
         } else {
           assert.equal(args[1], tools.ffmpeg)
@@ -74,6 +140,12 @@ const runtime = {
           const polling = await invoke(controller.listDownloadJobsController, null, { query: {} })
           const visible = polling.data.data.find((entry) => entry.id === job.id)
           assert.deepEqual(visible.processing, { stage: 'converting_video', percent: 65 })
+          const live = (await invoke(controller.getActiveDownloadProgressController)).data.data.find((row) => row.id === job.id)
+          assert.equal(live.finished, true)
+          assert.equal(live.speed, null)
+          assert.equal(live.eta, null)
+          assert.deepEqual(live.processing, visible.processing)
+          assert.doesNotMatch(JSON.stringify(live), /APPLAN2|\.mp4|format_id|executionToken/)
           assert.equal(visible.downloaded_bytes, 45000)
           assert.equal(job.progress, 99)
           assert.equal(job.downloaded_bytes, 45000)
@@ -116,8 +188,10 @@ const guard = {
   '../config/database.js': 'export const getDatabase=()=>globalThis.r1CodecFixture.sequelize',
   './executablePathService.js': toolGuard,
   './downloadPathService.js': 'export async function getDefaultDownloadPath(){return globalThis.r1CodecFixture.workspace}; export const resolveValidatedDownloadPath=getDefaultDownloadPath',
-  './processInterruptionService.js': 'export function resolveCtrlBreakHelperPath(){return "fixture-helper"}; export const gracefullyInterruptProcess=null, terminateProcessTree=null',
-  './networkRecoveryService.js': 'export function clearJobRetryState(){}; export function scheduleJobRetry(){throw Error("Unexpected timers")}; export const checkNetworkConnectivity=null',
+  './processInterruptionService.js': 'export function resolveCtrlBreakHelperPath(){return "fixture-helper"}; ' +
+    'export async function gracefullyInterruptProcess(entry){entry.childProcess.emit("close",1,"SIGTERM");return {success:true}}; export const terminateProcessTree=null',
+  './networkRecoveryService.js': 'export function clearJobRetryState(){}; export function scheduleJobRetry(id){' +
+    'const jobs=globalThis.r1CodecFixture.retryJobs;if(!jobs) throw Error("Unexpected timers");jobs.push(id)}; export const checkNetworkConnectivity=null',
   electron: 'export const app={}'
 }
 const hooks = registerHooks({
@@ -224,6 +298,28 @@ async function invoke(handler, body, request = {}) {
   return handler({ body, ...request }, res, (error) => { throw error })
 }
 
+test('B-ARCH-001 and B-FRAG-001 production builder matches six pre-change captures', () => {
+  const fixtures = [
+    [{ outputFormat: 'mp4', mp4FormatSelector: '137+140', videoDownloadMode: 'original' },
+      'd20a8b15492655145895d23c298f1c6d65b6e19f1fee1c9532dac2d2225859d1'],
+    [{ outputFormat: 'mp4', mp4FormatSelector: 'b[format_id=22]', videoDownloadMode: 'editing' },
+      'd09a813618d93ba731a9cec66cb964a18f62b1fa53c8f11b41a9c87cf295293d'],
+    [{ outputFormat: 'mp4', mp4FormatSelector: '137+140', videoDownloadMode: 'editing' },
+      '35500c5177ccd8295aecb781bc7cbc7a43158fb6dbe0eaed4ef5424c672512e9'],
+    [{ outputFormat: 'mp3', audioBitrateKbps: 128 }, '0d679bbc7aaadb81756b9321f19a225eb11bcb29704cef692cbd1f934ae1026e'],
+    [{ outputFormat: 'mp3', audioBitrateKbps: 192 }, '8d9abf6c135374a3345198c912909c6b0da6809a0ed8d17c7805e773ff7dbaf1'],
+    [{ outputFormat: 'mp3', audioBitrateKbps: 320 }, '5b2e79ba343a1813b0f8ef52a68b67ade6e650fd6d88c81e0bd70a4f6f308df6']
+  ]
+  for (const [options, expected] of fixtures) {
+    const args = service.buildYtDlpArgs({
+      sourceUrl: 'https://example.invalid/fixture', downloadPath: 'fixture-output', tempPath: 'fixture-work',
+      jsRuntimeOption: 'node:fixture-node', ffmpegLocation: 'fixture-tools', jobId: 7, quality: '720p',
+      transfer: { fragmentCandidate: true, concurrency: 4 }, ...options
+    })
+    assert.equal(createHash('sha256').update(JSON.stringify(args)).digest('hex'), expected)
+  }
+})
+
 test('R1-020–031,036 actual controller, production preparation, and process-mocked dispatch', async (t) => {
   // Guard URL security's real DNS boundary. Only the offline fixture host can be requested.
   const { default: dns } = await import('node:dns')
@@ -243,6 +339,75 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
   cleanup.setCleanupHandlerForTesting(() => ({ success: true }))
   await runMigrations(sequelize)
   const { MediaItem, DownloadJob, DownloadFile } = initializeModels(sequelize)
+  await t.test('C-DB controlled SQLite checkpoint pressure comparison', async () => {
+    await sequelize.query('CREATE TEMP TABLE checkpoint_fixture (value INTEGER NOT NULL)')
+    await sequelize.query('INSERT INTO checkpoint_fixture VALUES (0)')
+    const count = 200
+    async function measure(coalesced) {
+      let writes = 0
+      let inFlight = 0
+      let maxInFlight = 0
+      let release
+      let first
+      const blocked = new Promise((resolve) => { release = resolve })
+      const began = new Promise((resolve) => { first = resolve })
+      const write = async ({ progress }) => {
+        maxInFlight = Math.max(maxInFlight, ++inFlight)
+        if (++writes === 1) {
+          first()
+          await blocked
+        }
+        await sequelize.query('UPDATE checkpoint_fixture SET value = ?', { replacements: [progress] })
+        inFlight--
+      }
+      const latest = createProgressCheckpoint(write)
+      let ordered = Promise.resolve()
+      const schedule = (progress) => {
+        if (coalesced) latest.schedule({ progress })
+        else ordered = ordered.then(() => write({ progress }))
+      }
+      schedule(1)
+      await began
+      for (let i = 2; i <= count; i++) schedule(i)
+      const start = performance.now()
+      release()
+      if (coalesced) assert.equal(await latest.flush(), null)
+      else await ordered
+      const flushMs = Math.round(performance.now() - start)
+      const [[row]] = await sequelize.query('SELECT value FROM checkpoint_fixture')
+      assert.equal(row.value, count)
+      assert.equal(maxInFlight, 1)
+      return { writeCount: writes, flushMs, maxInFlight, finalValue: row.value, pendingDepth: coalesced ? 1 : count - 1 }
+    }
+    const ordered = await measure(false)
+    const coalesced = await measure(true)
+    assert.equal(ordered.writeCount, 200)
+    assert.equal(coalesced.writeCount, 2)
+    console.log(JSON.stringify({ stage: 'sqlite_checkpoint_fixture', events: count, ordered, coalesced }))
+  })
+  await t.test('C1-DB SQLite persists a checkpoint arriving at worker release', async () => {
+    let writes = 0
+    const arrival = Promise.withResolvers()
+    const checkpoint = createProgressCheckpoint(async ({ progress }) => {
+      writes++
+      await sequelize.query('UPDATE checkpoint_fixture SET value = ?', { replacements: [progress] })
+      if (progress === 201) {
+        queueMicrotask(() => queueMicrotask(() => {
+          checkpoint.schedule({ progress: 202 })
+          arrival.resolve()
+        }))
+      }
+    })
+    const start = performance.now()
+    checkpoint.schedule({ progress: 201 })
+    await arrival.promise
+    assert.equal(await checkpoint.flush(), null)
+    const flushMs = performance.now() - start
+    const [[row]] = await sequelize.query('SELECT value FROM checkpoint_fixture')
+    assert.equal(row.value, 202)
+    assert.equal(writes, 2)
+    console.log(JSON.stringify({ stage: 'sqlite_release_boundary', inputs: 2, writes, finalValue: row.value, flushMs }))
+  })
   await MediaItem.create({ source_url: sourceUrl, platform: 'youtube', title: 'Controlled fixture' })
   queue.setExecutorForTesting(async () => {})
   analyzer.setAnalyzerForTesting(async (url, options) => {
@@ -282,6 +447,7 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
 
   const job = await service.prepareDownloadJobExecution(id)
   assert.equal(job.args[job.args.indexOf('-f') + 1], 'bv[format_id=397]+ba[format_id=140]')
+  assert.deepEqual(job.transfer.streams.map(({ id, role }) => [id, role]), [['397', 'video'], ['140', 'audio']])
   assert.equal(job.args[job.args.indexOf('--js-runtimes') + 1], 'node:' + tools.node)
   assert.equal(job.args.at(-1), sourceUrl)
   assert.notEqual(job.tempPath, workspace)
@@ -296,7 +462,14 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
 
   const timings = new Map()
   service.setExecutionHooksForTesting({ onEditingTiming: (stage, elapsed) => timings.set(stage, elapsed) })
-  const result = await service.executeDownloadJob(id)
+  const admittedAt = performance.now()
+  runtime.checkLiveRate = true
+  let result
+  try {
+    result = await service.executeDownloadJob(id, { requestAt: admittedAt, queuedAt: admittedAt })
+  } finally {
+    runtime.checkLiveRate = false
+  }
   service.resetExecutionHooksForTesting()
   assert.equal(runtime.doubleError, undefined)
   assert.deepEqual(runtime.calls.map((call) => call[1]), [tools['yt-dlp'], tools.ffmpeg])
@@ -313,6 +486,12 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
     'completion_lock_wait', 'completion_transaction', 'cleanup']) {
     assert.ok(timings.get(stage) >= 0, stage)
   }
+  for (const stage of ['request_to_queue', 'queue_wait', 'url_admission', 'media_analysis', 'source_selection',
+    'disk_space', 'workspace', 'launch_to_first_observed_bytes', 'observed_byte_activity_span', 'child_acquisition_elapsed']) {
+    assert.ok(timings.get(stage) >= 0, stage)
+  }
+  console.log(JSON.stringify({ stage: 'mock_lifecycle_timings_ms',
+    values: Object.fromEntries([...timings].map(([key, ms]) => [key, Math.round(ms * 10) / 10])) }))
 
   const bad = await create(body)
   runtime.badOutput = true
@@ -320,6 +499,22 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
   runtime.badOutput = false
   assert.equal((await DownloadJob.findByPk(bad.data.data.id)).status, 'failed')
   assert.equal(await DownloadFile.count({ where: { download_job_id: bad.data.data.id } }), 0)
+
+  await t.test('C1-DB required durable write failure blocks job completion', async () => {
+    const blocked = await create(body)
+    assert.equal(blocked.code, 201)
+    const id = blocked.data.data.id
+    assert.ok(Number.isSafeInteger(id))
+    await sequelize.query(`CREATE TEMP TRIGGER c1_reject_checkpoint BEFORE UPDATE OF downloaded_bytes
+      ON download_jobs WHEN OLD.id = ${id} AND NEW.downloaded_bytes > 0
+      BEGIN SELECT RAISE(ABORT, 'C1 synthetic checkpoint error'); END`)
+    await assert.rejects(() => service.executeDownloadJob(id))
+    const job = await DownloadJob.findByPk(id)
+    assert.equal(job.status, 'failed')
+    assert.equal(job.downloaded_bytes, 0)
+    assert.equal(await DownloadFile.count({ where: { download_job_id: id } }), 0)
+    assert.equal(service.getActiveDownloadProcess(id), null)
+  })
 
   const refused = await create(body)
   runtime.rejectAcquisition = true
@@ -393,6 +588,10 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
         const selector = result.args[result.args.indexOf('-f') + 1]
         assert.equal(result.args.at(-1), url)
         assert.equal(selector, mode === 'editing' ? 'b[format_id=' + id + ']' : mode === 'original' ? id : 'ba')
+        assert.equal(result.args.includes('--concurrent-fragments'), false)
+        assert.equal(result.transfer.streams[0].id, mode === 'mp3' ? null : id)
+        assert.equal(result.transfer.delivery, mode === 'mp3' ? 'unknown' :
+          evidence.protocol === 'm3u8_native' ? 'native-hls' : 'unknown')
         if (mode === 'editing') {
           assert.deepEqual([result.editingPlan.width, result.editingPlan.height], [width, height])
           assert.deepEqual([result.editingPlan.sourceBytes, result.editingPlan.sourceBytesIsEstimate], [bytes, estimated])
@@ -405,5 +604,184 @@ test('R1-020–031,036 actual controller, production preparation, and process-mo
         }
       }
     }
+  })
+
+  await t.test('C3 managed manual pause and same-mode resume retain aggregate proof', async () => {
+    expectedHostname = 'youtube.com'
+    runtime.fixtureWidth = 640
+    runtime.fixtureHeight = 360
+    analyzer.setAnalyzerForTesting(async () => parsed([picture(), sound()]))
+    const job = await service.createDownloadJob(body)
+    runtime.pauseReady = Promise.withResolvers()
+    const timing = {}
+    service.setExecutionHooksForTesting({ onDownloadTiming: (stage, ms) => { timing['fresh_' + stage] = ms } })
+    const first = service.executeDownloadJob(job.id).catch((error) => error)
+    const partial = await runtime.pauseReady.promise
+    try {
+      const pauseStarted = performance.now()
+      const paused = await queue.pauseDownloadJob(job.id)
+      assert.equal(paused.outcome, 'paused')
+      await first
+      timing.pause_persist_ms = performance.now() - pauseStarted
+      const durable = await DownloadJob.findByPk(job.id)
+      assert.equal(durable.status, 'paused')
+      assert.equal(durable.downloaded_bytes, 4000)
+      assert.equal(durable.total_bytes, 45000)
+      const displayed = (await invoke(controller.listDownloadJobsController, null, { query: {} })).data.data.find((row) => row.id === job.id)
+      assert.deepEqual(displayed.retainedTransfer, { bytes: 4000, total: 45000, confidence: 'exact' })
+      assert.equal(Object.hasOwn(displayed, 'transfer_checkpoint'), false)
+      assert.equal((await stat(partial)).size, 4000)
+      const queued = []
+      const resumeRequested = performance.now()
+      const resumed = await queue.resumeDownloadJob(job.id, { isOnline: true, enqueue: (id) => queued.push(id) })
+      timing.resume_request_to_queue_ms = performance.now() - resumeRequested
+      assert.equal(resumed.outcome, 'resumed')
+      assert.deepEqual(queued, [job.id])
+    } finally {
+      runtime.pauseReady = null
+      service.resetExecutionHooksForTesting()
+    }
+    runtime.resumeProof = { id: job.id }
+    service.setExecutionHooksForTesting({ onDownloadTiming: (stage, ms) => { timing['resumed_' + stage] = ms } })
+    try {
+      const result = await service.executeDownloadJob(job.id)
+      assert.equal(result.job.status, 'completed')
+      assert.equal(result.job.video_download_mode, 'editing')
+      assert.equal(result.job.downloaded_bytes, 45000)
+      assert.ok(timing.fresh_preparation >= 0 && timing.resumed_preparation >= 0)
+      console.log(JSON.stringify({ stage: 'c3_manual_resume_timings', timing }))
+    } finally {
+      runtime.resumeProof = null
+      service.resetExecutionHooksForTesting()
+    }
+  })
+
+  await t.test('C3 native-process double disconnect keeps verified retained data and registers once', async () => {
+    expectedHostname = 'youtube.com'
+    analyzer.setAnalyzerForTesting(async () => parsed([picture(), sound()]))
+    const job = await service.createDownloadJob({ ...body, videoDownloadMode: 'original' })
+    runtime.pauseReady = Promise.withResolvers()
+    runtime.retryJobs = []
+    runtime.syntheticDisconnect = true
+    try {
+      const running = service.executeDownloadJob(job.id).catch((error) => error)
+      const retained = await runtime.pauseReady.promise
+      const failure = await running
+      assert.equal(failure.code, 'NETWORK_ERROR')
+      const durable = await DownloadJob.findByPk(job.id)
+      assert.equal(durable.status, 'interrupted')
+      assert.equal(durable.downloaded_bytes, 4000)
+      assert.equal(durable.total_bytes, 45000)
+      assert.equal((await stat(retained)).size, 4000)
+      assert.deepEqual(runtime.retryJobs, [job.id])
+      assert.equal(service.getActiveDownloadProcess(job.id), null)
+      await queue.pauseDownloadJob(job.id)
+      assert.equal((await DownloadJob.findByPk(job.id)).status, 'paused')
+      const resumed = await queue.resumeDownloadJob(job.id, { isOnline: true, enqueue: () => {} })
+      assert.equal(resumed.outcome, 'resumed')
+      analyzer.setAnalyzerForTesting(async () => parsed([picture({ format_id: '399' }), sound()]))
+      const before = runtime.calls.length
+      await assert.rejects(() => service.executeDownloadJob(job.id), { code: 'FORMAT_UNAVAILABLE' })
+      assert.equal(runtime.calls.length, before)
+      assert.equal((await stat(retained)).size, 4000)
+    } finally {
+      runtime.pauseReady = null
+      runtime.retryJobs = null
+      runtime.syntheticDisconnect = false
+    }
+  })
+
+  await t.test('B-RETRY production range fallback runs once after releasing the previous attempt', async () => {
+    expectedHostname = 'youtube.com'
+    runtime.fixtureWidth = 640
+    runtime.fixtureHeight = 360
+    const dispatch = () => runtime.calls.filter((call) => call[1] === tools['yt-dlp'])
+    const makeJob = () => service.createDownloadJob(body)
+    let preparations = 0
+    let changeIdentity = false
+    analyzer.setAnalyzerForTesting(async () => parsed([
+      picture({ format_id: changeIdentity && preparations++ > 0 ? '399' : '397' }), sound()
+    ]))
+
+    runtime.rangeFailures = 1
+    const firstCount = dispatch().length
+    const first = await makeJob()
+    runtime.captureRangeChild = true
+    runtime.rangeJobId = first.id
+    let retryObserved = false
+    service.setExecutionHooksForTesting({
+      async beforePrepareWorkspace({ jobId }) {
+        if (jobId !== first.id || !runtime.rangeChild) return
+        runtime.rangeChild.stdout.write('[download] 75% APPLAN2_FORMAT:"397" ' +
+          'APPLAN2_PROGRESS:{"status":"downloading","downloaded_bytes":99999}\n')
+        const row = (await invoke(controller.getActiveDownloadProgressController)).data.data
+          .find((entry) => entry.id === first.id)
+        assert.ok(row.attempt > runtime.rangeAttempt)
+        assert.equal(row.bytes, 0)
+        assert.equal(row.speed, null)
+        assert.equal(row.eta, null)
+        retryObserved = true
+      }
+    })
+    let result
+    try {
+      result = await service.executeDownloadJob(first.id)
+    } finally {
+      runtime.captureRangeChild = false
+      service.resetExecutionHooksForTesting()
+    }
+    assert.equal(retryObserved, true)
+    assert.equal(result.job.status, 'completed')
+    assert.equal(result.job.video_download_mode, 'editing')
+    const [previousArgs, retryArgs] = dispatch().slice(firstCount)
+    assert.deepEqual(retryArgs, previousArgs)
+    assert.equal(dispatch().length - firstCount, 2)
+    assert.equal(service.getActiveDownloadProcess(first.id), null)
+
+    runtime.rangeFailures = 3
+    const secondCount = dispatch().length
+    const second = await makeJob()
+    await assert.rejects(() => service.executeDownloadJob(second.id), { code: 'YT_DLP_FAILED' })
+    assert.equal(dispatch().length - secondCount, 2)
+    assert.equal((await DownloadJob.findByPk(second.id)).status, 'failed')
+    assert.equal(service.getActiveDownloadProcess(second.id), null)
+
+    changeIdentity = true
+    runtime.rangeFailures = 1
+    const thirdCount = dispatch().length
+    const third = await makeJob()
+    await assert.rejects(() => service.executeDownloadJob(third.id), { code: 'FORMAT_UNAVAILABLE' })
+    assert.equal(dispatch().length - thirdCount, 1)
+    assert.equal((await DownloadJob.findByPk(third.id)).status, 'failed')
+
+    analyzer.setAnalyzerForTesting(async () => {
+      throw Object.assign(Error('HTTP 429; timed out reading secondary metadata'), { code: 'YOUTUBE_RATE_LIMITED' })
+    })
+    const limited = await makeJob()
+    const limitedCount = dispatch().length
+    await assert.rejects(() => service.executeDownloadJob(limited.id), { code: 'YOUTUBE_RATE_LIMITED' })
+    assert.equal(dispatch().length, limitedCount)
+    assert.equal((await DownloadJob.findByPk(limited.id)).status, 'failed')
+    assert.equal(service.getActiveDownloadProcess(limited.id), null)
+
+    analyzer.setAnalyzerForTesting(async () => parsed([picture(), sound()]))
+    runtime.diskFull = true
+    const diskFull = await makeJob()
+    await assert.rejects(() => service.executeDownloadJob(diskFull.id), { code: 'DISK_FULL' })
+    assert.equal((await DownloadJob.findByPk(diskFull.id)).status, 'failed')
+    assert.equal(await DownloadFile.count({ where: { download_job_id: diskFull.id } }), 0)
+    runtime.diskFull = false
+
+    runtime.rangeFailures = 1
+    const stopped = await makeJob()
+    const stoppedCount = dispatch().length
+    cleanup.setCleanupHandlerForTesting(() => {
+      service.getActiveDownloadProcess(stopped.id).shutdownRequested = true
+      return { success: true }
+    })
+    assert.equal(await service.executeDownloadJob(stopped.id), null)
+    assert.equal(dispatch().length - stoppedCount, 1)
+    assert.equal((await DownloadJob.findByPk(stopped.id)).status, 'queued')
+    assert.equal(service.getActiveDownloadProcess(stopped.id), null)
   })
 })

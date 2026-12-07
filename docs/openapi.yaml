@@ -51,6 +51,58 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /api/downloads/progress:
+    get:
+      summary: Read active download progress
+      description: Returns transient snapshots without querying download history. An attempt number is for display ordering only.
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Current active attempts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: { type: boolean, const: true }
+                  data:
+                    type: array
+                    maxItems: 2
+                    items:
+                      type: object
+                      required: [id, attempt, sequence, stage, bytes, total, confidence, percent, finished, speed, eta, age, stalled, processing]
+                      properties:
+                        id: { type: integer, minimum: 1 }
+                        attempt: { type: integer, minimum: 1 }
+                        sequence: { type: integer, minimum: 1 }
+                        stage:
+                          type: string
+                          enum: [preparing, downloading, finishing_transfer, merging, converting_audio, verifying, saving]
+                        bytes: { type: integer, minimum: 0 }
+                        total: { type: [integer, 'null'], minimum: 1 }
+                        confidence: { type: string, enum: [exact, estimated, unknown] }
+                        percent: { type: [number, 'null'], minimum: 0, maximum: 100 }
+                        finished: { type: boolean }
+                        speed: { type: [integer, 'null'], minimum: 0, description: 'Bytes per second' }
+                        eta: { type: [integer, 'null'], minimum: 1, description: 'Approximate remaining transfer seconds' }
+                        age: { type: [integer, 'null'], minimum: 0, description: 'Milliseconds since the last byte advance' }
+                        stalled: { type: boolean }
+                        processing:
+                          type: [object, 'null']
+                          required: [stage, percent]
+                          properties:
+                            stage:
+                              type: string
+                              enum: [merging, preparing, waiting_for_processing, remuxing, converting_video, converting_audio, verifying, saving]
+                            percent: { type: [integer, 'null'], minimum: 0, maximum: 99 }
+                            eta: { type: integer, minimum: 1, description: 'Approximate remaining processing seconds when fresh measured evidence is available' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
   /api/downloads:
     post:
       summary: Create or reuse download job
@@ -509,6 +561,22 @@ components:
                   type: array
                   items:
                     type: string
+                originalMp4:
+                  type: array
+                  description: Selected Original Quality transfer sizes from analysis, with no source identifiers.
+                  items:
+                    type: object
+                    required: [quality, sourceBytes]
+                    properties:
+                      quality:
+                        type: string
+                        pattern: '^\d+p$'
+                      sourceBytes:
+                        type: [integer, 'null']
+                        minimum: 1
+                      sourceBytesIsEstimate:
+                        type: boolean
+                        description: Present when sourceBytes is known.
                 editingMp4:
                   type: array
                   description: Exact editing acquisition plans by resolution. Local verification is still required.
@@ -642,6 +710,8 @@ components:
           type: number
         total_bytes:
           type: [number, 'null']
+        retainedTransfer:
+          $ref: '#/components/schemas/RetainedTransfer'
         error_message:
           type: [string, 'null']
         created_at:
@@ -652,6 +722,16 @@ components:
           type: object
         file:
           type: [object, 'null']
+
+    RetainedTransfer:
+      type: object
+      description: Locally verified durable retained transfer evidence for a recoverable job.
+      required: [bytes, total, confidence]
+      properties:
+        bytes: { type: integer, minimum: 1 }
+        total: { type: [integer, 'null'], minimum: 1 }
+        confidence: { type: string, enum: [exact, estimated, unknown] }
+        attempt: { type: integer, minimum: 1, description: Optional legacy same-session ordering hint }
 
     JobDetailsResponse:
       type: object
@@ -666,6 +746,9 @@ components:
           properties:
             job:
               type: object
+              properties:
+                retainedTransfer:
+                  $ref: '#/components/schemas/RetainedTransfer'
             file:
               type: [object, 'null']
 

@@ -44,6 +44,8 @@ import { extractUrlFromDataTransfer, validateMediaUrlInput } from '../utils/medi
 import { useDownloadDuplicateGuard } from '../hooks/useDownloadDuplicateGuard'
 import VideoCompatibilitySelector from '../features/videoCompatibility/VideoCompatibilitySelector'
 import EditingProcessingProgress from '../features/videoCompatibility/EditingProcessingProgress'
+import LiveTransferProgress, { withLiveProgress } from '../coreModules/liveProgress/LiveTransferProgress'
+import { useLiveDownloadProgress } from '../coreModules/liveProgress/useLiveDownloadProgress'
 import {
   getMp4ModeAvailability,
   getMp4ModeSize,
@@ -105,11 +107,11 @@ export default function DownloaderPage() {
 
   // Live Recent Downloads state
   const [recentDownloads, setRecentDownloads] = useState([])
+  const liveProgress = useLiveDownloadProgress(recentDownloads.some((job) => job.status === 'downloading'))
   const [isLoadingRecent, setIsLoadingRecent] = useState(true)
 
   const inputRef = useRef(null)
   const activeRequestIdRef = useRef(0)
-  const speedTrackerRef = useRef(new Map())
   const recentRequestRef = useRef(null)
   const isSubmittingDownloadRef = useRef(false)
   const hasActiveRecentRef = useRef(false)
@@ -664,7 +666,7 @@ export default function DownloaderPage() {
       const response = await listDownloads({ limit: 5 })
       if (response.ok && response.data?.success && Array.isArray(response.data.data)) {
         const normalized = response.data.data
-          .map((job) => normalizeDownloadJob(job, speedTrackerRef.current))
+          .map((job) => normalizeDownloadJob(job))
           .filter(Boolean)
         hasActiveRecentRef.current = normalized.some(
           (i) =>
@@ -704,10 +706,13 @@ export default function DownloaderPage() {
     }
 
     poll()
+    const onStateChanged = () => { void fetchRecentDownloads() }
+    window.addEventListener('applan2:download-state-changed', onStateChanged)
 
     return () => {
       isMounted = false
       if (timerId) clearTimeout(timerId)
+      window.removeEventListener('applan2:download-state-changed', onStateChanged)
     }
   }, [fetchRecentDownloads])
 
@@ -1682,7 +1687,8 @@ export default function DownloaderPage() {
                     : 'No recent downloads yet. Paste a link and click Download to start.'}
                 </div>
               ) : (
-                recentDownloads.map((item) => {
+                recentDownloads.map((row) => {
+                  const item = withLiveProgress(row, liveProgress.get(row.id))
                   const isDownloading = item.status === 'downloading'
                   const isPaused = item.status === 'paused'
                   const isInterrupted = item.status === 'interrupted'
@@ -1691,7 +1697,6 @@ export default function DownloaderPage() {
                   const isCompleted = item.status === 'completed'
                   const isFailed = item.status === 'failed'
                   const isCancelled = item.status === 'cancelled'
-                  const showProgress = isDownloading || isPaused || isInterrupted || isResuming
 
                   return (
                     <div
@@ -1719,65 +1724,11 @@ export default function DownloaderPage() {
                           <span>
                             {item.format} • {item.quality}
                           </span>
-                          {isDownloading && item.speedText && item.speedText !== '—' && (
-                            <span className="text-primary font-semibold">{item.speedText}</span>
-                          )}
                           {isCompleted && item.fileBytes > 0 && <span>{item.fileSize}</span>}
-                          {isInterrupted && (
-                            <span className="text-amber-400 font-semibold">0 KB/s</span>
-                          )}
-                          {isPaused && (
-                            <span className="text-purple-400 font-semibold">0 KB/s</span>
-                          )}
                         </div>
 
-                        {/* Downloading, Paused, Interrupted & Resuming state: active progress bar */}
-                        {item.processing && <EditingProcessingProgress processing={item.processing} />}
-                        {showProgress && !item.processing && (
-                          <div className="mt-1.5 flex flex-col gap-1">
-                            <div className="flex items-center justify-between text-[10px]">
-                              <span className="text-text-muted">
-                                {item.progressText !== '0 B'
-                                  ? item.progressText
-                                  : item.fileSize || item.size}
-                              </span>
-                              <span className="text-text font-bold">{item.progress}%</span>
-                            </div>
-                            <div className="w-full h-1.5 rounded-full bg-surface-elevated overflow-hidden">
-                              <div
-                                className={`h-full rounded-full transition-all duration-300 ${
-                                  isPaused
-                                    ? 'bg-purple-500/80'
-                                    : isInterrupted
-                                      ? 'bg-amber-400/80'
-                                      : 'theme-accent-gradient-2'
-                                }`}
-                                style={{ width: `${item.progress}%` }}
-                              />
-                            </div>
-                            {isPaused ? (
-                              <div className="text-[10px] text-purple-400 font-medium flex items-center gap-1.5">
-                                <Pause className="w-3 h-3" />
-                                Paused ({item.progress}%)
-                              </div>
-                            ) : isInterrupted ? (
-                              <div className="text-[10px] text-amber-400 font-medium flex items-center gap-1.5">
-                                <span className="inline-block w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-                                Waiting for connection
-                              </div>
-                            ) : isResuming ? (
-                              <div className="text-[10px] text-primary font-medium flex items-center gap-1.5">
-                                <span className="inline-block w-1.5 h-1.5 rounded-full bg-primary animate-pulse" />
-                                Resuming...
-                              </div>
-                            ) : item.etaDisplay ? (
-                              <div className="text-[10px] text-text-muted/80">
-                                Estimated time remaining:{' '}
-                                <span className="text-text font-medium">{item.etaDisplay}</span>
-                              </div>
-                            ) : null}
-                          </div>
-                        )}
+                        {item.processing ? <EditingProcessingProgress processing={item.processing} />
+                          : (isDownloading || item.live) && <LiveTransferProgress item={item} />}
 
                         {/* Completed state */}
                         {isCompleted && (

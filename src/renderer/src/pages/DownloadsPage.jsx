@@ -23,6 +23,8 @@ import PlatformBadge from '../components/ui/PlatformBadge'
 import StatusBadge from '../components/ui/StatusBadge'
 import Pagination from '../components/common/Pagination'
 import EditingProcessingProgress from '../features/videoCompatibility/EditingProcessingProgress'
+import LiveTransferProgress, { withLiveProgress } from '../coreModules/liveProgress/LiveTransferProgress'
+import { useLiveDownloadProgress } from '../coreModules/liveProgress/useLiveDownloadProgress'
 import { useDownloadsManager } from '../hooks/useDownloadsManager'
 import { useDownloadJobActions } from '../hooks/useDownloadJobActions'
 import {
@@ -88,6 +90,7 @@ export default function DownloadsPage() {
     status: statusFilter,
     statuses: statusesFilter
   })
+  const liveProgress = useLiveDownloadProgress(downloadsList.some((job) => job.status === 'downloading'))
 
   // Auto-clamp current page if total pages decreases (e.g. after deletion or filter change)
   const totalPages = Math.max(1, Math.ceil(totalMatchingRecords / pageSize))
@@ -473,7 +476,8 @@ export default function DownloadsPage() {
 
             {/* Table Body */}
             <tbody className="divide-y divide-primary/10 text-xs">
-              {downloadsList.map((item, idx) => {
+              {downloadsList.map((row, idx) => {
+                const item = withLiveProgress(row, liveProgress.get(row.id))
                 const isDownloading = item.status === 'downloading'
                 const isPaused = item.status === 'paused'
                 const isInterrupted = item.status === 'interrupted'
@@ -482,7 +486,6 @@ export default function DownloadsPage() {
                 const isCompleted = item.status === 'completed'
                 const isFailed = item.status === 'failed'
                 const isCancelled = item.status === 'cancelled'
-                const showRecoveryInfo = isDownloading || isPaused || isInterrupted || isResuming
                 const itemIndex = offset + idx + 1
                 const retryButtonState = getRetryButtonState(retryingJobId, item.id)
 
@@ -540,7 +543,9 @@ export default function DownloadsPage() {
 
                     {/* Progress Bar & Numerical Metrics */}
                     <td className="py-3.5 px-4">
-                      {item.processing ? <EditingProcessingProgress processing={item.processing} /> : (
+                      {item.processing ? <EditingProcessingProgress processing={item.processing} /> : (isDownloading || item.live) ? (
+                        <LiveTransferProgress item={item} />
+                      ) : (
                       <div className="flex flex-col gap-1.5">
                         <div className="flex items-center justify-between text-[11px]">
                           <span className="font-bold text-text">{item.progress}%</span>
@@ -549,54 +554,7 @@ export default function DownloadsPage() {
                           </span>
                         </div>
 
-                        {/* Progress Bar Track */}
-                        <div className="w-full h-2 rounded-full bg-background overflow-hidden border border-primary/10">
-                          <div
-                            className={`h-full rounded-full transition-all duration-300 ${
-                              isPaused
-                                ? 'bg-purple-500/80'
-                                : isInterrupted
-                                  ? 'bg-amber-400/80'
-                                  : isDownloading || isResuming
-                                    ? 'theme-accent-gradient-2'
-                                    : 'bg-primary/20'
-                            }`}
-                            style={{ width: `${item.progress}%` }}
-                          />
-                        </div>
-
-                        {/* Live Speed & ETA when downloading, paused, interrupted, or resuming */}
-                        {showRecoveryInfo && (
-                          <div className="flex items-center justify-between text-[10px] text-text-muted mt-0.5">
-                            {isPaused ? (
-                              <>
-                                <span className="text-purple-400 font-semibold">0 KB/s</span>
-                                <span className="text-purple-400 font-medium">Paused</span>
-                              </>
-                            ) : isInterrupted ? (
-                              <>
-                                <span className="text-amber-400 font-semibold">0 KB/s</span>
-                                <span className="text-amber-400 font-medium">
-                                  Waiting for connection
-                                </span>
-                              </>
-                            ) : isResuming ? (
-                              <>
-                                <span className="text-primary font-semibold">—</span>
-                                <span className="text-primary font-medium">Resuming...</span>
-                              </>
-                            ) : (
-                              <>
-                                <span className="text-primary font-semibold">
-                                  {item.speedText || '—'}
-                                </span>
-                                <span className="text-text-muted/80">
-                                  {item.etaText || 'Calculating...'}
-                                </span>
-                              </>
-                            )}
-                          </div>
-                        )}
+                        <progress aria-label="Download progress" max={100} value={item.progress} className="download-progress-bar h-2 w-full" />
                       </div>
                       )}
                     </td>
@@ -604,8 +562,8 @@ export default function DownloadsPage() {
                     {/* Status Column with animated spinner, gear, or hourglass */}
                     <td className="py-3.5 px-4">
                       <StatusBadge
-                        status={item.displayStatus || item.status}
-                        subtitle={item.processing ? null : getStatusSubtitle(
+                        status={item.processing ? 'finalizing' : item.displayStatus || item.status}
+                        subtitle={isDownloading || item.live ? null : getStatusSubtitle(
                           item.statusText,
                           item.displayStatus || item.status
                         )}
