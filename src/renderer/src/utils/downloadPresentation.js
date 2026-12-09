@@ -6,6 +6,7 @@ export { formatBytes } from './mediaMetadata.js'
 const EDITING_STAGES = new Map([
   ['merging', 'Merging streams'],
   ['preparing', 'Preparing video'],
+  ['waiting_for_processing', 'Waiting for processing resources'],
   ['remuxing', 'Preparing video for editing'],
   ['converting_video', 'Converting video'],
   ['converting_audio', 'Converting audio'],
@@ -23,6 +24,7 @@ export function formatDownloadSpeed(bytesPerSec) {
   if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) {
     return '—'
   }
+  if (bytesPerSec < 1) return '<1 B/s'
   return `${formatBytes(bytesPerSec, 1)}/s`
 }
 
@@ -271,9 +273,11 @@ export function normalizeDownloadJob(job, speedTracker = null) {
   const stageLabel = isDownloading && job.video_download_mode === 'editing'
     ? EDITING_STAGES.get(job.processing?.stage) : null
   const percent = job.processing?.percent
+  const processingEta = formatEta(job.processing?.eta)
   const processing = stageLabel ? {
     label: stageLabel,
     percent: Number.isInteger(percent) && percent >= 0 && percent <= 99 ? percent : null,
+    ...(processingEta ? { eta: processingEta } : {}),
     transfer: downloadedBytes > 0 ? `Download finished — ${downloadedBytesFormatted}` : 'Download finished'
   } : null
   const isPreparingEditing = isDownloading && job.video_download_mode === 'editing' && progress >= 99
@@ -397,6 +401,7 @@ export function normalizeDownloadJob(job, speedTracker = null) {
     progress: isCancelled ? 0 : progress,
     progressText: isCancelled ? '0 B' : progressText,
     processing,
+    retainedTransfer: job.retainedTransfer ?? null,
     speedText: isCancelled ? null : speedText,
     etaText: isCancelled ? null : etaText,
     etaDisplay: isCancelled ? null : etaDisplay,

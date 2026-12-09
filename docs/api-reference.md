@@ -169,6 +169,7 @@ POST /api/media/analyze
   - `data.platform` (_string_) is a stable provider ID of 1 to 50 characters matching `^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$`. The server derives it from the validated URL and registry. String validity alone grants no admission.
   - Internet Archive (`internetarchive`) and Jamendo (`jamendo`) are registered as disabled candidates. Their URLs remain unsupported in this endpoint.
   - `availableFormats.editingMp4` lists the resolutions with exact Editing & Playback acquisition plans. An empty list means no plan was found. `provisional` indicates missing source metadata and requires local inspection. All outputs still require verification. `sourceBytes` estimates transfer size when known. Existing `mp4Qualities` remains the Original Quality list.
+  - `availableFormats.originalMp4` optionally reports `quality`, `sourceBytes` (or null) and, when known, `sourceBytesIsEstimate` for the same Original Quality selection used by download preparation. These describe source transfer bytes, independent of the final output size and disk-space checks. The projection exposes no new source identifiers or stream URLs.
   - The current response fields and five existing IDs are preserved. Clients generated from the previous closed enum may need updating before future IDs are emitted.
 - **Error Responses:**
   - `400 Bad Request`: Invalid URL, unsupported scheme (`file://`, `ftp://`), loopback/private destination (`127.0.0.1`, `localhost`), credentials in URL, or nonstandard port.
@@ -571,3 +572,10 @@ Execute the automated contract test suite with the isolated Electron mock loader
 ```bash
 node --loader file:///C:/Users/hvpmj/.gemini/antigravity/brain/9a69517e-1cad-4889-9340-cb25557cd165/scratch/electron_mock_loader.mjs tests/api_contract_tests.js
 ```
+# Live download progress
+
+`GET /api/downloads/progress` uses the existing local bearer authentication and IPC bridge. It returns `{ success: true, data: [...] }` with up to two active attempts. No history lookup is performed. The job `id`, `attempt` and `sequence` order snapshots for display. They grant no process or job privileges.
+
+Download list and detail jobs may include `retainedTransfer` with `bytes`, nullable `total` and exact, estimated or unknown `confidence`. The projection can be reconstructed from locally verified durable evidence across application restarts. It does not establish remote byte-resource identity. Durable projections omit the optional legacy same-session `attempt`. Existing `progress` remains a weighted lifecycle checkpoint.
+
+`bytes` and `total` describe retained transfer bytes. `confidence` is `exact`, `estimated` or `unknown`. An unknown `total` or `percent` is `null`. `speed` is bytes per second, and `eta` is approximate remaining transfer time in seconds. Both can be `null`. `age` is milliseconds since the last observed byte advance and `stalled` invalidates speed and ETA. `stage`, `finished` and optional R3 `processing` distinguish transfer from subsequent work. A transfer percentage of 100 means evidence of transfer completion. The existing durable status and verified file still determine successful job completion.

@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { mkdir, rm, lstat, readdir, rmdir, realpath, unlink } from 'node:fs/promises'
+import { getTransferFileRole, matchesEarlyTransferFiles, readTransferCheckpoint } from '../coreModules/liveProgress/transferContinuity.js'
 
 // Dedicated hidden subfolder for job-isolated partial and intermediate files
 export const PARTIAL_DOWNLOADS_DIR_NAME = '.applan2-partial-downloads'
@@ -675,6 +676,12 @@ export function isPartialDownloadResumable(partialResult) {
   )
 }
 
+// An inconclusive inspection cannot grant append or cleanup permission.
+export function getPartialRecoveryDisposition(partialResult) {
+  if (isPartialDownloadResumable(partialResult)) return 'reusable'
+  return partialResult?.isMissing ? 'missing' : 'preserve'
+}
+
 /**
  * Step 09.E / Step 09.A - Inspects and verifies partial download artifacts for an interrupted job.
  * Checks both the target download directory (for .part files) and the job-owned
@@ -696,13 +703,43 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
 
   const normalizedDownloadPath = path.resolve(downloadPath.trim())
   const validFiles = []
+  const retainedNames = new Set()
+  const retainedRoles = new Set()
+  const earlyOwnedFiles = []
+  const transferPlan = options.transferJob?.id === jobId ? readTransferCheckpoint(options.transferJob) : null
   let totalBytes = 0
+  let inspectionIncomplete = false
+  let hasArtifacts = false
+  const jobMarker = `[job-${jobId}]`
+  const isInside = (target) => {
+    const relative = path.relative(normalizedDownloadPath, target)
+    return relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)
+  }
+  const isPartialMedia = (name) => name.endsWith('.part') && !/\.part-frag\d+/i.test(name)
+  const isFinishedStream = (name) => name.includes(jobMarker) &&
+    /\.f[a-z0-9_-]+\.(?:mp4|m4a|webm|mkv|aac|opus|mp3|ts)$/i.test(name)
+  const countMedia = (name, file, fileStat, inWorkspace = false, earlyOwned = false) => {
+    if ((!isPartialMedia(name) && !(inWorkspace && isFinishedStream(name))) || !fileStat.isFile() || fileStat.size <= 0) return
+    if (transferPlan) {
+      const role = getTransferFileRole(transferPlan, name)
+      if (fileStat.nlink !== 1 || !role || retainedRoles.has(role)) {
+        inspectionIncomplete = true
+        return
+      }
+      retainedRoles.add(role)
+    }
+    const key = name.toLowerCase().replace(/\.part$/, '')
+    if (retainedNames.has(key)) return
+    retainedNames.add(key)
+    const entry = { path: file, size: fileStat.size, ...(earlyOwned ? { owned: true } : {}) }
+    validFiles.push(entry)
+    if (earlyOwned && earlyOwnedFiles.length <= 2) earlyOwnedFiles.push(entry)
+    totalBytes += fileStat.size
+  }
 
   // 1. Check target downloadPath for yt-dlp .part files belonging to this job
   try {
     const entries = await readdir(normalizedDownloadPath)
-    const jobMarker = `[job-${jobId}]`
-
     for (const entry of entries) {
       if (!entry.includes(jobMarker)) continue
       const isPart =
@@ -712,6 +749,7 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
         entry.endsWith('.temp')
 
       if (isPart) {
+        hasArtifacts = true
         const fullPath = path.join(normalizedDownloadPath, entry)
         try {
           const fileStat = await lstat(fullPath)
@@ -728,7 +766,7 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
           }
           // Ensure realpath stays inside download directory
           const realTarget = await realpath(fullPath)
-          if (!realTarget.toLowerCase().startsWith(normalizedDownloadPath.toLowerCase())) {
+          if (!isInside(realTarget)) {
             return {
               isValid: false,
               partialBytes: 0,
@@ -739,17 +777,14 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
               isResumable: false
             }
           }
-          if (fileStat.isFile() && fileStat.size > 0) {
-            validFiles.push({ path: fullPath, size: fileStat.size })
-            totalBytes += fileStat.size
-          }
-        } catch {
-          // File may have been removed or locked
+          countMedia(entry, fullPath, fileStat)
+        } catch (error) {
+          if (error.code !== 'ENOENT') inspectionIncomplete = true
         }
       }
     }
-  } catch {
-    // Cannot read downloadPath
+  } catch (error) {
+    if (error.code !== 'ENOENT') inspectionIncomplete = true
   }
 
   // 2. Check job-owned temporary workspace (.applan2-partial-downloads/job-ID)
@@ -771,7 +806,7 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
 
     if (tempDirStat.isDirectory()) {
       const realTempDir = await realpath(jobTempPath)
-      if (!realTempDir.toLowerCase().startsWith(normalizedDownloadPath.toLowerCase())) {
+      if (!isInside(realTempDir) || path.relative(jobTempPath, realTempDir) !== '') {
         return {
           isValid: false,
           partialBytes: 0,
@@ -785,6 +820,7 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
 
       const tempEntries = await readdir(jobTempPath)
       for (const tempEntry of tempEntries) {
+        hasArtifacts = true
         const fullTempPath = path.join(jobTempPath, tempEntry)
         try {
           const fileStat = await lstat(fullTempPath)
@@ -800,7 +836,7 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
             }
           }
           const realFile = await realpath(fullTempPath)
-          if (!realFile.toLowerCase().startsWith(normalizedDownloadPath.toLowerCase())) {
+          if (!isInside(realFile)) {
             return {
               isValid: false,
               partialBytes: 0,
@@ -811,17 +847,17 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
               isResumable: false
             }
           }
-          if (fileStat.isFile() && fileStat.size > 0) {
-            validFiles.push({ path: fullTempPath, size: fileStat.size })
-            totalBytes += fileStat.size
-          }
-        } catch {
-          // Ignore
+          countMedia(tempEntry, fullTempPath, fileStat, true,
+            options.transferJob?.id === jobId && fileStat.nlink === 1 &&
+            realTempDir.toLowerCase() === jobTempPath.toLowerCase() &&
+            realFile.toLowerCase() === fullTempPath.toLowerCase())
+        } catch (error) {
+          if (error.code !== 'ENOENT') inspectionIncomplete = true
         }
       }
     }
-  } catch {
-    // Workspace does not exist or inaccessible
+  } catch (error) {
+    if (error.code !== 'ENOENT') inspectionIncomplete = true
   }
 
   // 3. Documented tolerance for SQLite periodic byte checkpointing
@@ -844,13 +880,14 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
   ) {
     // When SQLite explicitly records 0 saved bytes and 0 progress (e.g. fresh job or post-rejection reset),
     // any existing partial file on disk is an uncheckpointed stale artifact and cannot be safely resumed.
-    if (totalBytes > 0) {
+    if (totalBytes > 0 && !matchesEarlyTransferFiles(options.transferJob, normalizedDownloadPath,
+      earlyOwnedFiles, totalBytes)) {
       isConsistent = false
     }
   }
 
   const isValid = validFiles.length > 0 && totalBytes > 0
-  const isResumable = Boolean(isValid && isConsistent && totalBytes > 0)
+  const isResumable = Boolean(isValid && isConsistent && !inspectionIncomplete)
   // Progress reconciliation: Reconcile persisted progress to verified actual file size on disk,
   // never fabricating bytes or reporting unverified checkpoint values.
   const reconciledBytes = isResumable ? totalBytes : 0
@@ -862,6 +899,7 @@ export async function verifyJobPartialDownload(jobId, downloadPath, options = {}
     isConsistent,
     isUnsafe: false,
     isResumable,
-    files: validFiles
+    files: validFiles,
+    isMissing: !hasArtifacts && !inspectionIncomplete
   }
 }

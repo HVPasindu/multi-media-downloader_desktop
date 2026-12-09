@@ -68,13 +68,15 @@ test('R3-SIZE-005–009,012–014 selected pairs and conservative fallback evide
 
 test('R3-SIZE-016–021 mode, best and selected-resolution labels reflect the current analysis', () => {
   const source = media([
+    movie({ tbr: 6200 }),
     movie({ format_id: 'original', filesize: 4000000, vcodec: 'av01.0.01M.08' }),
-    movie({ tbr: 6200 }), movie({ format_id: 'low', height: 480, width: 272, filesize: 1048576 })
+    movie({ format_id: 'low', height: 480, width: 272, filesize: 1048576 })
   ], 10, 'instagram')
   const label = (item, mode, quality) => getMp4ModeSize(item, mode, quality, getMp4ModeAvailability(item, mode))
   assert.equal(label(source, 'editing', 'best'), 'Transfer ~7.4 MB')
   assert.equal(label(source, 'editing', '480p'), 'Transfer 1 MB')
   assert.notEqual(label(source, 'original', 'best'), label(source, 'editing', 'best'))
+  assert.equal(label(source, 'original', 'best'), 'Transfer 3.8 MB')
   assert.equal(label(media([movie()]), 'editing', 'best'), 'Transfer size unavailable')
   assert.deepEqual(source.audioOptions, ['mp3'])
   assert.deepEqual([128, 192, 320].map((bitrate) => estimateMp3BitrateSize(source, bitrate)),

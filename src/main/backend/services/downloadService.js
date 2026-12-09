@@ -1,5 +1,6 @@
 import { getDatabase } from '../config/database.js'
 import { spawn, execFile } from 'node:child_process'
+import { availableParallelism } from 'node:os'
 import { getSavedDownloadPath } from './downloadSettingsService.js'
 import { getDefaultDownloadPath, resolveValidatedDownloadPath } from './downloadPathService.js'
 import { stat, lstat } from 'node:fs/promises'
@@ -19,8 +20,8 @@ import {
 import {
   prepareJobTemporaryWorkspace,
   cleanupJobTemporaryFiles,
-  verifyJobPartialDownload,
-  isPartialDownloadResumable
+  getPartialRecoveryDisposition,
+  verifyJobPartialDownload
 } from './downloadCleanupService.js'
 import {
   validateDownloadFolder,
@@ -49,6 +50,16 @@ import {
 import { isEditingJob, normalizeVideoDownloadMode } from './videoCompatibility/videoDownloadMode.js'
 import { isExactEditingSelector, selectEditingFormat } from './videoCompatibility/compatibleFormatSelector.js'
 import { inspectEngineDiagnostics } from './mediaEngineCompatibility.js'
+import { describeTransfer } from '../coreModules/downloadOptimization/transferPolicy.js'
+import { findOriginalMp4Source } from './videoCompatibility/originalSourceSelection.js'
+import { createTransferProgress, readProgressFormatId, isByteCount } from '../coreModules/liveProgress/transferProgress.js'
+import { createLineReader } from '../coreModules/liveProgress/lineReader.js'
+import { createProgressCheckpoint } from '../coreModules/liveProgress/progressCheckpoint.js'
+import { createEditingProcessingBudget } from '../coreModules/resourceManagement/editingThreadBudget.js'
+import {
+  captureTransferCheckpoint, checkRetainedSelection, getRetainedTransfer, readTransferCheckpoint,
+  reconcileTransferCheckpoint, withholdTransferCheckpoint
+} from '../coreModules/liveProgress/transferContinuity.js'
 import {
   convertEditingSource,
   isVerifiedEditingPublication,
@@ -83,6 +94,7 @@ export const SUPPORTED_MP3_BITRATES = Object.freeze([128, 192, 320])
 
 // Track yt-dlp processes for actively running jobs
 const activeDownloadProcesses = new Map()
+const editingProcessingBudget = createEditingProcessingBudget(availableParallelism())
 
 // Helper to detect transient SQLite lock/busy errors across Sequelize and sqlite3 driver
 export function isSqliteBusyError(error) {
@@ -148,13 +160,13 @@ export class DownloadPausedError extends Error {
 // Step 09.F - Detect yt-dlp resume/range incompatibility (HTTP 416 / Requested Range Not Satisfiable)
 export function isResumeIncompatibilityError(error) {
   if (!error) return false
+  if (error.code && error.code !== DOWNLOAD_ERROR_CODES.YT_DLP_FAILED) return false
   if (error.details?.resumeIncompatible === true) return true
   const raw = String(error?.cause?.stderr || error?.message || error?.stderr || '').toLowerCase()
 
   return (
-    raw.includes('416') ||
-    raw.includes('range not satisfiable') ||
-    raw.includes('requested range not satisfiable')
+    /\bhttp(?:\s+error|\s+status(?:\s+code)?)?[:\s]+416\b/.test(raw) ||
+    raw.includes('range not satisfiable')
   )
 }
 
@@ -175,9 +187,11 @@ export async function shutdownActiveDownloads({ timeoutMs = 5000 } = {}) {
   }
 
   console.log(`[download] Shutting down ${jobEntries.length} active download process(es)...`)
+  const started = performance.now()
 
   for (const [, processEntry] of jobEntries) {
     processEntry.shutdownRequested = true
+    processEntry.processingAbort?.abort()
   }
 
   await Promise.allSettled(
@@ -186,11 +200,26 @@ export async function shutdownActiveDownloads({ timeoutMs = 5000 } = {}) {
         if (processEntry.childProcess && !processEntry.closed) {
           await gracefullyInterruptDownloadProcess(processEntry, timeoutMs)
         }
+        await processEntry.flushForShutdown?.()
       } catch (err) {
         console.error(`[download] Error interrupting job ${jobId} during shutdown:`, err)
       }
     })
   )
+
+  // Process exit and progress flush can precede the durable interrupted-state
+  // update. Let each owned attempt settle before the caller closes SQLite.
+  let timer
+  try {
+    await Promise.race([
+      Promise.allSettled(jobEntries.map(([, entry]) => entry.executionSettled)),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, timeoutMs - (performance.now() - started)))
+      })
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
 
   try {
     await withCompletionWriteLock(async () => {})
@@ -297,7 +326,7 @@ export function buildYtDlpArgs({
   jsRuntimeOption = 'node',
   ffmpegLocation = null,
   videoDownloadMode = 'original'
-}) {
+}, includeProgressIdentity = false) {
   if (typeof sourceUrl !== 'string' || !sourceUrl.trim()) {
     throw new Error('A valid source URL is required')
   }
@@ -330,7 +359,9 @@ export function buildYtDlpArgs({
 
     // Structured download progress output
     '--progress-template',
-    'download:[download] %(progress._percent_str)s APPLAN2_PROGRESS:%(progress.{status,downloaded_bytes,total_bytes,total_bytes_estimate,filename})j',
+    'download:[download] %(progress._percent_str)s ' +
+      (includeProgressIdentity ? 'APPLAN2_FORMAT:%(info.format_id)j ' : '') +
+      'APPLAN2_PROGRESS:%(progress.{status,downloaded_bytes,total_bytes,total_bytes_estimate,filename})j',
 
     // Structured post-processing events
     '--progress-template',
@@ -500,6 +531,10 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
           if (existingEntry) {
             processEntry.executionToken = existingEntry.executionToken
             processEntry.editingProcessing = existingEntry.editingProcessing
+            processEntry.liveProgress = existingEntry.liveProgress
+            processEntry.flushForShutdown = existingEntry.flushForShutdown
+            processEntry.executionSettled = existingEntry.executionSettled
+            processEntry.processingAbort = existingEntry.processingAbort
             processEntry.cancelRequested = Boolean(existingEntry.cancelRequested)
             processEntry.pauseRequested = Boolean(existingEntry.pauseRequested)
             processEntry.shutdownRequested = Boolean(existingEntry.shutdownRequested)
@@ -541,7 +576,6 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
         let solverFailed = false
         let formatUnavailable = false
         let resumeIncompatible = false
-        let stdoutBuffer = ''
         let finalFilePath = null
 
         const fileMarker = 'APPLAN2_FINAL_FILE:'
@@ -618,21 +652,12 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
           }
         }
 
+        const lines = createLineReader(handleOutputLine)
         child.stdout.setEncoding('utf8')
         child.stderr.setEncoding('utf8')
 
         // Read stdout safely, line by line
-        child.stdout.on('data', (chunk) => {
-          stdoutBuffer += chunk
-
-          const lines = stdoutBuffer.split(/\r?\n/)
-
-          stdoutBuffer = lines.pop() ?? ''
-
-          for (const line of lines) {
-            handleOutputLine(line)
-          }
-        })
+        child.stdout.on('data', lines.push)
 
         // Read errors and warnings
         child.stderr.on('data', (text) => {
@@ -684,9 +709,7 @@ function runManagedMediaProcess(args, onProgress, onOutputLine, options) {
           processEntry.markClosed(exitCode, signal)
 
           // Process any remaining output FIRST (before checking exit status)
-          if (stdoutBuffer.trim()) {
-            handleOutputLine(stdoutBuffer)
-          }
+          lines.finish()
 
           if (processEntry.shutdownRequested) {
             settleReject(
@@ -769,10 +792,9 @@ export async function claimQueuedDownloadJob(jobId) {
     error_message: null
   }
 
-  // Step 09.I - Preserve existing progress & downloaded bytes if job has existing progress (resuming job)
+  // A zero weighted lifecycle checkpoint does not invalidate separately verified retained bytes.
   if (job.progress == null || job.progress <= 0) {
     updatePayload.progress = 0
-    if (!isEditingJob(job)) updatePayload.downloaded_bytes = 0
   }
 
   const [updatedCount] = await DownloadJob.update(updatePayload, {
@@ -800,6 +822,7 @@ export async function markDownloadJobCompleted(jobId, transaction = null) {
     {
       status: 'completed',
       progress: 100,
+      transfer_checkpoint: null,
       error_message: null
     },
     {
@@ -941,6 +964,7 @@ export async function cancelRunningDownload(jobId, timeoutMs = 4000) {
     processEntry.phase === 'starting' ||
     (!processEntry.childProcess && processEntry.phase === 'finalizing')
   ) {
+    processEntry.processingAbort?.abort()
     if (processEntry.managedByJobExecutor && processEntry.cancelPersistedPromise) {
       const persistResult = await Promise.race([
         processEntry.cancelPersistedPromise,
@@ -1184,71 +1208,10 @@ export function resetExecutionHooksForTesting() {
  * @returns {{ selector: string, type: 'separate_merge'|'combined_stream', formatSelector: string, estimatedRequiredBytes: number|null, videoFormat: object, audioFormat: object|null }}
  */
 function resolveMp4FormatSelector(availableFormats, requestedQuality) {
+  const selection = findOriginalMp4Source(availableFormats, requestedQuality)
+  if (selection) return selection
+
   const mp4Formats = Array.isArray(availableFormats?.mp4Formats) ? availableFormats.mp4Formats : []
-  const audioFormats = Array.isArray(availableFormats?.audioFormats)
-    ? availableFormats.audioFormats
-    : []
-
-  const hasFormatId = (format) =>
-    typeof format?.formatId === 'string' && format.formatId.trim().length > 0
-
-  const matchingVideos = mp4Formats.filter(
-    (format) => format?.quality === requestedQuality && hasFormatId(format)
-  )
-
-  // 1. Prefer video-only MP4 with separate compatible audio
-  const videoOnly = [...matchingVideos].reverse().find((format) => format.audioIncluded === false)
-
-  const isPreferredAudio = (format) => {
-    if (!hasFormatId(format)) return false
-    const ext = String(format.extension || '').toLowerCase()
-    const codec = String(format.audioCodec || '').toLowerCase()
-    return (
-      ext === 'm4a' ||
-      ext === 'mp4' ||
-      ext === 'aac' ||
-      codec.includes('aac') ||
-      codec.includes('mp4a')
-    )
-  }
-
-  const compatibleAudio =
-    [...audioFormats].reverse().find(isPreferredAudio) ||
-    [...audioFormats].reverse().find(hasFormatId)
-
-  // 2. Otherwise use a combined MP4 stream containing audio
-  const combinedVideo = [...matchingVideos]
-    .reverse()
-    .find((format) => format.audioIncluded === true)
-
-  if (videoOnly && compatibleAudio) {
-    const selector = `${videoOnly.formatId}+${compatibleAudio.formatId}`
-    const vSize = Number(videoOnly.fileSize) || 0
-    const aSize = Number(compatibleAudio.fileSize) || 0
-    const estimatedRequiredBytes = vSize > 0 || aSize > 0 ? Math.ceil((vSize + aSize) * 2.5) : null
-
-    return {
-      selector,
-      type: 'separate_merge',
-      formatSelector: selector,
-      estimatedRequiredBytes,
-      videoFormat: videoOnly,
-      audioFormat: compatibleAudio
-    }
-  } else if (combinedVideo) {
-    const selector = combinedVideo.formatId
-    const cSize = Number(combinedVideo.fileSize) || 0
-    const estimatedRequiredBytes = cSize > 0 ? Math.ceil(cSize * 2.0) : null
-
-    return {
-      selector,
-      type: 'combined_stream',
-      formatSelector: selector,
-      estimatedRequiredBytes,
-      videoFormat: combinedVideo,
-      audioFormat: null
-    }
-  }
 
   // 3. Reject unsupported quality with descriptive error
   const qualityExists = mp4Formats.some((format) => format?.quality === requestedQuality)
@@ -1269,7 +1232,8 @@ function resolveMp4FormatSelector(availableFormats, requestedQuality) {
   )
 }
 
-export async function prepareDownloadJobExecution(jobId) {
+export async function prepareDownloadJobExecution(jobId, timingObserver) {
+  const timeStage = (stage, action) => timeEditingStage(timingObserver, stage, action)
   if (!Number.isInteger(jobId) || jobId <= 0) {
     throw new Error('A valid Download Job ID is required')
   }
@@ -1296,7 +1260,7 @@ export async function prepareDownloadJobExecution(jobId) {
 
   const mode = normalizeVideoDownloadMode(job.output_format, job.video_download_mode ?? undefined)
   let admission
-  if (mode !== 'editing') admission = await validateMediaUrl(media.source_url)
+  if (mode !== 'editing') admission = await timeStage('url_admission', () => validateMediaUrl(media.source_url))
 
   // Get the selected or default download folder
   const savedPath = await getSavedDownloadPath(AppSetting)
@@ -1319,7 +1283,7 @@ export async function prepareDownloadJobExecution(jobId) {
   if (mode === 'editing') {
     if (editingSource || existingValidFile) validateMediaUrlSyntax(media.source_url)
     else {
-      admission = await validateMediaUrl(media.source_url)
+      admission = await timeStage('url_admission', () => validateMediaUrl(media.source_url))
       editingTools = await resolveEditingAcquisitionTools()
     }
   }
@@ -1338,17 +1302,28 @@ export async function prepareDownloadJobExecution(jobId) {
   let mp4FormatSelector = null
   let estimatedRequiredBytes = null
   let editingPlan = null
+  // The MP3 selector is resolved by yt-dlp. Do not extract a second time to guess its protocol.
+  let transfer = job.output_format === 'mp3' ? describeTransfer({ outputFormat: 'mp3' }) : null
 
   if (job.output_format === 'mp4' && !editingSource && !(mode === 'editing' && existingValidFile)) {
-    const analysis = await analyzeMedia(media.source_url, { toolchain, refreshPartial: mode === 'editing' })
+    const analysis = await timeStage('media_analysis', () => analyzeMedia(media.source_url, {
+      toolchain, refreshPartial: mode === 'editing', timingObserver
+    }))
     const availableFormats = analysis.availableFormats ?? {}
 
+    const selectionAt = timingObserver ? performance.now() : 0
     const resolved = mode === 'editing'
       ? selectEditingFormat(availableFormats, job.quality, { partialExtraction: analysis.extractionStatus?.partial })
       : resolveMp4FormatSelector(availableFormats, job.quality)
     if (mode === 'editing') editingPlan = resolved
+    transfer = editingPlan?.transfer ?? describeTransfer({
+      video: resolved.videoFormat,
+      audio: resolved.audioFormat,
+      partial: analysis.extractionStatus?.partial
+    })
     mp4FormatSelector = resolved.selector
     estimatedRequiredBytes = resolved.estimatedRequiredBytes
+    timingObserver?.('source_selection', performance.now() - selectionAt)
   } else if (job.output_format === 'mp3') {
     if (Number.isFinite(media.duration_seconds) && media.duration_seconds > 0) {
       // Audio stream size estimation: duration (seconds) * bitrate (kbps * 1000 / 8)
@@ -1361,10 +1336,10 @@ export async function prepareDownloadJobExecution(jobId) {
   }
 
   // Step 04.37 - Insufficient disk space preflight detection
-  const diskCheck = await checkDownloadDiskSpace({
+  const diskCheck = await timeStage('disk_space', () => checkDownloadDiskSpace({
     downloadPath,
     estimatedRequiredBytes
-  })
+  }))
 
   if (!diskCheck.sufficient) {
     throw new DownloadError(
@@ -1374,7 +1349,7 @@ export async function prepareDownloadJobExecution(jobId) {
   }
 
   // Create a dedicated temporary workspace for this download job
-  const tempPath = await prepareJobTemporaryWorkspace(job.id, downloadPath)
+  const tempPath = await timeStage('workspace', () => prepareJobTemporaryWorkspace(job.id, downloadPath))
 
   if (editingSource || (mode === 'editing' && existingValidFile)) {
     return { jobId, downloadPath, tempPath, existingValidFile, editingSource, editingPlan }
@@ -1396,7 +1371,7 @@ export async function prepareDownloadJobExecution(jobId) {
     jsRuntimeOption: toolchain.jsRuntimeOption,
     ffmpegLocation,
     videoDownloadMode: mode
-  })
+  }, true)
 
   return {
     jobId: job.id,
@@ -1406,7 +1381,8 @@ export async function prepareDownloadJobExecution(jobId) {
     downloadExecutable: toolchain.executablePath,
     platform: admission?.platform,
     existingValidFile,
-    editingPlan
+    editingPlan,
+    transfer
   }
 }
 
@@ -1686,9 +1662,26 @@ export async function verifyFinalMediaContent(filePath, expectedFormat, options 
   return true
 }
 
+function currentEditingProcessing(entry) {
+  const status = entry?.editingProcessing?.current
+  if (!status) return null
+  const { updatedAt, eta, ...view } = status
+  return eta != null && performance.now() - updatedAt <= 5000 ? { ...view, eta } : view
+}
+
 export function getEditingProcessing(job) {
   if (job.status !== 'downloading' || !isEditingJob(job)) return null
-  return activeDownloadProcesses.get(job.id)?.editingProcessing?.current ?? null
+  return currentEditingProcessing(activeDownloadProcesses.get(job.id))
+}
+
+export function listActiveDownloadProgress() {
+  const rows = []
+  for (const [id, entry] of activeDownloadProcesses) {
+    if (!entry.liveProgress || entry.cancelRequested || entry.pauseRequested || entry.shutdownRequested) continue
+    rows.push({ id, ...entry.liveProgress.snapshot(), processing: currentEditingProcessing(entry) })
+    if (rows.length === 2) break
+  }
+  return rows
 }
 
 //save download file in downloadfile table
@@ -1771,7 +1764,18 @@ export async function saveDownloadedFile(
   return downloadFile
 }
 
+const RETRY_RANGE = Symbol('retryRange')
+
 export async function executeDownloadJob(jobId, options = {}) {
+  const result = await executeDownloadJobAttempt(jobId, {
+    isResumeRetry: options?.isResumeRetry, queuedAt: options?.queuedAt, requestAt: options?.requestAt
+  })
+  if (!result?.[RETRY_RANGE]) return result
+  // The first attempt's finally has now released ownership. Keep the existing queue slot.
+  return executeDownloadJobAttempt(jobId, { isResumeRetry: true, previousAcquisition: result[RETRY_RANGE] })
+}
+
+async function executeDownloadJobAttempt(jobId, options) {
   // If an active process entry already exists for this job ID, check if it is shutting down / winding down
   const existingEntry = activeDownloadProcesses.get(jobId)
   if (existingEntry) {
@@ -1794,6 +1798,7 @@ export async function executeDownloadJob(jobId, options = {}) {
 
   // Generate unique execution ownership token
   const executionToken = Symbol(`execution_${jobId}`)
+  const executionSettled = Promise.withResolvers()
 
   let cancelPersistedResolver
   const cancelPersistedPromise = new Promise((resolve) => {
@@ -1829,6 +1834,7 @@ export async function executeDownloadJob(jobId, options = {}) {
     pauseRequested: false,
     childProcess: null,
     managedByJobExecutor: true,
+    executionSettled: executionSettled.promise,
     cancelPersistedPromise,
     markCancelPersisted: settleCancel,
     pausePersistedPromise,
@@ -1844,6 +1850,7 @@ export async function executeDownloadJob(jobId, options = {}) {
     if (currentEntry?.executionToken === executionToken) {
       activeDownloadProcesses.delete(jobId)
     }
+    executionSettled.resolve()
   }
 
   let claimedJob = null
@@ -1884,12 +1891,22 @@ export async function executeDownloadJob(jobId, options = {}) {
 
   // Main download lifecycle variables
   const editing = isEditingJob(claimedJob)
-  const timingObserver = editing && executionHooksForTesting?.onEditingTiming
+  const timingObserver = executionHooksForTesting?.onDownloadTiming ??
+    (editing ? executionHooksForTesting?.onEditingTiming : undefined)
+  if (timingObserver && Number.isFinite(options.queuedAt)) {
+    timingObserver('queue_wait', performance.now() - options.queuedAt)
+    if (Number.isFinite(options.requestAt)) timingObserver('request_to_queue', options.queuedAt - options.requestAt)
+  }
+  const live = createTransferProgress(claimedJob.downloaded_bytes)
+  startupEntry.liveProgress = live
   const timeStage = (stage, action) => timeEditingStage(timingObserver, stage, action)
-  if (editing) startupEntry.editingProcessing = { current: null }
-  const reportEditingStage = (stage, percent = null) => {
+  if (editing) {
+    startupEntry.editingProcessing = { current: null }
+    startupEntry.processingAbort = new AbortController()
+  }
+  const reportEditingStage = (stage, percent = null, eta = null) => {
     if (activeDownloadProcesses.get(jobId)?.executionToken === startupEntry.executionToken) {
-      startupEntry.editingProcessing.current = { stage, percent }
+      startupEntry.editingProcessing.current = { stage, percent, eta, updatedAt: performance.now() }
     }
   }
   const outputProfile = { videoDownloadMode: claimedJob.video_download_mode, quality: claimedJob.quality }
@@ -1906,16 +1923,21 @@ export async function executeDownloadJob(jobId, options = {}) {
   let editingSourceRetained = false
   let finalFilePath = null
   let verificationFailed = false
-  let progressWriteChain = Promise.resolve()
   let lastScheduledProgress = claimedJob.progress || 0
   let progressWriteError = null
   let lastScheduledBytes = claimedJob.downloaded_bytes || 0
   let latestObservedBytes = claimedJob.downloaded_bytes || 0
   let lastBytesWriteAt = 0
-  let lastScheduledTotalBytes = null
-  let lastScheduledTotalIsEstimate = false
+  let lastScheduledTotalBytes = claimedJob.total_bytes
+  let lastScheduledTotalIsEstimate = Boolean(claimedJob.total_bytes_is_estimate)
   let latestObservedTotalBytes = null
   let latestObservedTotalIsEstimate = false
+  const checkpoint = createProgressCheckpoint(async ({ progress, bytes }) => {
+    if (activeDownloadProcesses.get(jobId)?.executionToken !== executionToken) return
+    if (progress !== undefined) await updateDownloadJobProgress(jobId, progress)
+    if (bytes) await updateDownloadJobDownloadedBytes(jobId, ...bytes)
+  })
+  const flushProgress = async () => { progressWriteError = await checkpoint.flush() }
 
   const scheduleOverallProgress = (overallPercent) => {
     if (overallPercent === null) {
@@ -1935,24 +1957,14 @@ export async function executeDownloadJob(jobId, options = {}) {
 
     lastScheduledProgress = nextProgress
 
-    progressWriteChain = progressWriteChain
-      .then(async () => {
-        if (progressWriteError) {
-          return
-        }
-
-        await updateDownloadJobProgress(jobId, nextProgress)
-      })
-      .catch((error) => {
-        progressWriteError ??= error
-      })
+    checkpoint.schedule({ progress: nextProgress })
   }
 
   const scheduleDownloadedBytes = (
     downloadedBytes,
     force = false,
-    totalBytes = null,
-    totalBytesIsEstimate = false
+    totalBytes = latestObservedTotalBytes,
+    totalBytesIsEstimate = latestObservedTotalIsEstimate
   ) => {
     // Validate byte count
     if (!Number.isSafeInteger(downloadedBytes) || downloadedBytes < 0) {
@@ -1961,21 +1973,19 @@ export async function executeDownloadJob(jobId, options = {}) {
 
     // Remember the latest observed network bytes
     latestObservedBytes = Math.max(latestObservedBytes, downloadedBytes)
+    downloadedBytes = latestObservedBytes
 
-    if (Number.isFinite(totalBytes) && totalBytes > 0) {
-      latestObservedTotalBytes = totalBytes
-      latestObservedTotalIsEstimate = Boolean(totalBytesIsEstimate)
-    }
-
-    const currentTotalBytes =
-      Number.isFinite(totalBytes) && totalBytes > 0 ? totalBytes : latestObservedTotalBytes
-    const currentTotalIsEstimate =
-      Number.isFinite(totalBytes) && totalBytes > 0
-        ? Boolean(totalBytesIsEstimate)
-        : latestObservedTotalIsEstimate
+    const inconclusive = live.hasInconclusiveSize()
+    const prior = totalBytes == null && inconclusive ? getRetainedTransfer(claimedJob) : null
+    const retained = prior?.bytes === downloadedBytes ? prior : null
+    const currentTotalBytes = Number.isSafeInteger(totalBytes) && totalBytes >= downloadedBytes && totalBytes > 0
+      ? totalBytes : retained?.total ?? null
+    const currentTotalIsEstimate = currentTotalBytes !== null &&
+      (retained ? retained.confidence === 'estimated' : Boolean(totalBytesIsEstimate))
+    latestObservedTotalBytes = currentTotalBytes
+    latestObservedTotalIsEstimate = currentTotalIsEstimate
 
     const totalChanged =
-      currentTotalBytes !== null &&
       (currentTotalBytes !== lastScheduledTotalBytes ||
         currentTotalIsEstimate !== lastScheduledTotalIsEstimate)
 
@@ -2004,25 +2014,53 @@ export async function executeDownloadJob(jobId, options = {}) {
     lastBytesWriteAt = now
 
     // Preserve the existing ordered database queue
-    progressWriteChain = progressWriteChain
-      .then(async () => {
-        if (progressWriteError) {
-          return
-        }
+    const durable = selectedForTransfer ? captureTransferCheckpoint(claimedJob, execution, {
+      bytes: downloadedBytes, total: live.checkpoint().total, inconclusive, streams: live.streamSizes()
+    }) : undefined
+    checkpoint.schedule({ bytes: [downloadedBytes, currentTotalBytes, currentTotalIsEstimate, true, durable] })
+  }
+  startupEntry.flushForShutdown = async () => {
+    scheduleDownloadedBytes(latestObservedBytes, true, latestObservedTotalBytes, latestObservedTotalIsEstimate)
+    await flushProgress()
+    if (progressWriteError) throw new DownloadError(DOWNLOAD_ERROR_CODES.DATABASE_ERROR)
+  }
+  let selectedForTransfer = false
+  const retainedFields = (bytes, partial, downloadPath) => {
+    const current = live.checkpoint()
+    const raw = selectedForTransfer ? captureTransferCheckpoint(claimedJob, execution, {
+      ...current, bytes, inconclusive: live.hasInconclusiveSize(), streams: live.streamSizes()
+    }, partial) : claimedJob.transfer_checkpoint
+    const job = { id: jobId, media_id: claimedJob.media_id, output_format: claimedJob.output_format,
+      video_download_mode: claimedJob.video_download_mode, quality: claimedJob.quality,
+      audio_bitrate_kbps: claimedJob.audio_bitrate_kbps, transfer_checkpoint: raw }
+    const transfer_checkpoint = bytes > 0 ? reconcileTransferCheckpoint(job, downloadPath, partial) : null
+    const verified = readTransferCheckpoint({ ...job, transfer_checkpoint })
+    const total = verified?.complete ? verified.streams.reduce((n, s) => n + s.size, 0) : null
+    return { downloaded_bytes: bytes, total_bytes: total, transfer_checkpoint,
+      total_bytes_is_estimate: total !== null && verified.streams.some((s) => s.confidence === 'estimated') }
+  }
 
-        await updateDownloadJobDownloadedBytes(
-          jobId,
-          downloadedBytes,
-          currentTotalBytes,
-          currentTotalIsEstimate
-        )
-      })
-      .catch((error) => {
-        progressWriteError ??= error
-      })
+  const inspectRetainedAtBoundary = async () => {
+    const { DownloadJob, AppSetting } = getDatabase().models
+    const downloadPath = execution?.downloadPath || await resolveValidatedDownloadPath(AppSetting)
+    const latestJob = (await DownloadJob.findByPk(jobId)) || claimedJob
+    const savedBytes = Math.max(latestJob.downloaded_bytes || 0, latestObservedBytes || 0)
+    const partial = downloadPath && await verifyJobPartialDownload(jobId, downloadPath, {
+      transferJob: latestJob, savedDownloadedBytes: savedBytes, savedProgress: latestJob.progress
+    }).catch(() => null)
+    const disposition = getPartialRecoveryDisposition(partial)
+    const reconciledBytes = disposition === 'reusable' ? partial.reconciledBytes : 0
+    const fields = retainedFields(reconciledBytes, partial, downloadPath)
+    if (disposition !== 'reusable') fields.progress = 0
+    if (disposition === 'preserve') fields.transfer_checkpoint = withholdTransferCheckpoint(latestJob)
+    return { disposition, reconciledBytes, fields }
   }
 
   let executionErrorPersisted = false
+  let preserveConflictingPartial = false
+  let acceptingNativeProgress = false
+  const ownsNativeProgress = () => acceptingNativeProgress &&
+    activeDownloadProcesses.get(jobId)?.executionToken === executionToken
 
   try {
     if (typeof executionHooksForTesting?.beforePrepareWorkspace === 'function') {
@@ -2038,7 +2076,7 @@ export async function executeDownloadJob(jobId, options = {}) {
     }
 
     try {
-      execution = await prepareDownloadJobExecution(jobId)
+      execution = await timeStage('preparation', () => prepareDownloadJobExecution(jobId, timingObserver))
 
       if (typeof executionHooksForTesting?.afterPrepareWorkspace === 'function') {
         await executionHooksForTesting.afterPrepareWorkspace({ jobId, execution, startupEntry })
@@ -2082,15 +2120,7 @@ export async function executeDownloadJob(jobId, options = {}) {
         throw new DownloadPausedError('Download was paused during preparation')
       }
 
-      const isTransient =
-        isTransientNetworkError(error) ||
-        error?.code === 'NETWORK_ERROR' ||
-        error?.code === 'DNS_LOOKUP_FAILED' ||
-        /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH)\b|network is unreachable|timed out|Temporary failure in name resolution|getaddrinfo\s+(?:ENOTFOUND|failed)|unable to connect/i.test(
-          String(error?.message || '') + ' ' + String(error?.stderr || '')
-        )
-
-      if (isTransient) {
+      if (isTransientNetworkError(error, { step: 'preparation' })) {
         if (startupEntry?.cancelRequested) {
           throw new DownloadCancelledError(
             'Download was cancelled before retrying transient failure'
@@ -2149,17 +2179,15 @@ export async function executeDownloadJob(jobId, options = {}) {
         throw error
       }
 
-      // Clean up any partially created temporary workspace if non-transient preparation failed
-      try {
-        const fallbackPath =
-          execution?.downloadPath ||
-          (await resolveValidatedDownloadPath(getDatabase().models.AppSetting))
-
-        if (fallbackPath) {
-          await cleanupJobTemporaryFiles(jobId, fallbackPath)
+      // A failed preparation can dispose of fresh scratch space only.
+      if (!readTransferCheckpoint(claimedJob) && !claimedJob.downloaded_bytes && !claimedJob.progress) {
+        try {
+          const fallbackPath = execution?.downloadPath ||
+            (await resolveValidatedDownloadPath(getDatabase().models.AppSetting))
+          if (fallbackPath) await cleanupJobTemporaryFiles(jobId, fallbackPath)
+        } catch {
+          // Ignore fallback cleanup errors during preparation failure.
         }
-      } catch {
-        // Ignore fallback cleanup errors during preparation failure
       }
 
       // Re-check cancellation or pause after async path resolution and cleanup waits
@@ -2258,6 +2286,7 @@ export async function executeDownloadJob(jobId, options = {}) {
         )
         let completionResult
         try {
+          live.finish('saving')
           if (editing) reportEditingStage('saving')
           completionResult = await withCompletionWriteLock(async () => {
             return await getDatabase().transaction(
@@ -2309,17 +2338,79 @@ export async function executeDownloadJob(jobId, options = {}) {
     }
 
     // Both MP3 and MP4 use structured download information
-    const streamTracker = createMultiStreamProgressTracker()
+    const previous = options.previousAcquisition
+    if (previous && !execution.editingSource &&
+        (previous.executable !== execution.downloadExecutable || previous.args.length !== execution.args.length ||
+         previous.args.some((arg, index) => arg !== execution.args[index]))) {
+      throw new DownloadError(DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE,
+        'The available source changed before the fresh download could start.')
+    }
+    const retainedSelection = checkRetainedSelection(claimedJob, execution)
+    if (!execution.editingSource && retainedSelection === 'changed') {
+      preserveConflictingPartial = true
+      throw new DownloadError(DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE,
+        'The selected source or destination changed. Existing partial files were preserved.')
+    }
+    let saved = readTransferCheckpoint(claimedJob)
+    if (!execution.editingSource && saved?.bytes > 0) {
+      preserveConflictingPartial = true
+      const partial = await timeStage('retained_partial_verification', () =>
+        verifyJobPartialDownload(jobId, execution.downloadPath, {
+          transferJob: claimedJob,
+          savedDownloadedBytes: Math.max(claimedJob.downloaded_bytes || 0, saved.bytes),
+          savedProgress: claimedJob.progress
+        }))
+      const restored = reconcileTransferCheckpoint(claimedJob, execution.downloadPath, partial)
+      if (!restored || partial.reconciledBytes !== claimedJob.downloaded_bytes) {
+        throw new DownloadError(DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED,
+          'Retained transfer data changed before launch. Existing partial files were preserved.')
+      }
+      saved = readTransferCheckpoint({ id: claimedJob.id, media_id: claimedJob.media_id,
+        output_format: claimedJob.output_format, video_download_mode: claimedJob.video_download_mode,
+        quality: claimedJob.quality, audio_bitrate_kbps: claimedJob.audio_bitrate_kbps, transfer_checkpoint: restored })
+      preserveConflictingPartial = false
+    }
+    const retainedStreams = retainedSelection === 'matching' ? saved.streams : []
+    const transferPlan = retainedStreams.length ? { ...execution.transfer,
+      streams: execution.transfer.streams.map((stream, i) => {
+        const prior = retainedStreams[i]
+        return stream.size?.confidence === 'exact' || prior.size === null ||
+          (stream.size?.bytes && prior.confidence !== 'exact') ? stream
+          : { ...stream, size: { bytes: prior.size, confidence: prior.confidence } }
+      }) } : execution.transfer
+    live.select(transferPlan, { matchingRetainedPlan: retainedSelection === 'matching', retainedStreams })
+    selectedForTransfer = Boolean(execution.transfer)
+    // Keep a verified retained projection available until the new attempt has
+    // evidence to replace it. Fresh work still durably records the chosen plan.
+    if (selectedForTransfer && !saved?.verified) {
+      const evidence = live.checkpoint()
+      scheduleDownloadedBytes(evidence.bytes, true, evidence.total, evidence.confidence === 'estimated')
+      await flushProgress()
+      if (progressWriteError) {
+        preserveConflictingPartial = Boolean(saved?.bytes)
+        throw progressWriteError
+      }
+    }
+    if (startupEntry.shutdownRequested) throw new DownloadInterruptedError('Interrupted before acquisition launch.')
+    if (startupEntry.cancelRequested) throw new DownloadCancelledError('Cancelled before acquisition launch.')
+    if (startupEntry.pauseRequested) throw new DownloadPausedError('Paused before acquisition launch.')
+    let transferEnded = false
+    let sawTransferEvent = false
+    const streamTracker = createMultiStreamProgressTracker((event, id) => {
+      sawTransferEvent = true
+      if (live.consume(event, id)) transferEnded = true
+    })
 
     // 6. Execute yt-dlp with MP3 and MP4 callbacks
     const acquisitionStarted = timingObserver ? performance.now() : null
     let mergeStarted = null
+    acceptingNativeProgress = !execution.editingSource
     const result = execution.editingSource ? { finalFilePath: execution.editingSource.path } : await runYtDlp(
       execution.args,
 
       // Existing MP3 percentage callback
       (streamPercent) => {
-        if (claimedJob.output_format !== 'mp3') {
+        if (!ownsNativeProgress() || claimedJob.output_format !== 'mp3') {
           return
         }
 
@@ -2332,7 +2423,17 @@ export async function executeDownloadJob(jobId, options = {}) {
 
       // Structured output callback for both MP3 and MP4
       (line) => {
+        if (!ownsNativeProgress()) return
+        sawTransferEvent = false
         const snapshot = streamTracker.consumeLine(line)
+        const started = snapshot?.postprocess?.status === 'started' && snapshot.postprocess.postprocessor
+        if (/^(?:FFmpeg)?Merger$/i.test(started || '') || line.startsWith('[Merger]')) {
+          live.finish('merging')
+          if (timingObserver) mergeStarted ??= performance.now()
+        } else if (claimedJob.output_format === 'mp3' &&
+            (/^(?:FFmpeg)?ExtractAudio$/i.test(started || '') || line.startsWith('[ExtractAudio]'))) {
+          live.finish('converting_audio')
+        }
 
         if (editing && startupEntry.editingProcessing.current?.stage !== 'merging' &&
             ((snapshot?.postprocess?.status === 'started' && /^(?:FFmpeg)?Merger$/i.test(snapshot.postprocess.postprocessor)) ||
@@ -2341,41 +2442,27 @@ export async function executeDownloadJob(jobId, options = {}) {
           if (timingObserver) mergeStarted = performance.now()
         }
 
-        if (!snapshot) {
-          return
-        }
-
-        // Sum downloaded network bytes from tracked streams
-        const totalDownloadedBytes = snapshot.streams.reduce((total, stream) => {
-          return total + stream.downloadedBytes
-        }, 0)
-
-        const allStreamsFinished =
-          snapshot.streams.length > 0 &&
-          snapshot.streams.every((stream) => stream.status === 'finished')
+        let allStreamsFinished = false
 
         // Transition to 'finalizing' phase when all streams complete so that
         // a concurrent Pause request can detect this and return 'already_finishing'
         // rather than interrupting yt-dlp's FFmpeg merge/post-process step.
-        if (allStreamsFinished) {
+        if (transferEnded) {
           const activeEntry = activeDownloadProcesses.get(jobId)
           if (activeEntry && activeEntry.phase === 'downloading') {
             activeEntry.phase = 'finalizing'
+            allStreamsFinished = true
+            live.finish('finishing_transfer')
           }
         }
 
-        const totals = aggregateStreamTotals(snapshot.streams)
-
-        // Save downloaded bytes and total bytes for both formats
-        scheduleDownloadedBytes(
-          totalDownloadedBytes,
-          allStreamsFinished,
-          totals.totalBytes,
-          totals.totalBytesIsEstimate
-        )
+        if (sawTransferEvent) {
+          const transfer = live.checkpoint()
+          scheduleDownloadedBytes(transfer.bytes, allStreamsFinished, transfer.total, transfer.confidence === 'estimated')
+        }
 
         // MP4 needs separate overall progress calculation
-        if (claimedJob.output_format === 'mp4') {
+        if (snapshot && claimedJob.output_format === 'mp4') {
           const overallPercent = calculateMp4OverallProgress(snapshot)
 
           scheduleOverallProgress(overallPercent)
@@ -2391,7 +2478,17 @@ export async function executeDownloadJob(jobId, options = {}) {
         ...(execution.downloadExecutable ? { executablePath: execution.downloadExecutable } : {})
       }
     )
+    acceptingNativeProgress = false
 
+    if (result.finalFilePath) live.finish(editing ? 'preparing' : 'verifying')
+    if (timingObserver && !execution.editingSource) {
+      const firstBytes = live.firstBytesAt()
+      if (firstBytes !== null) {
+        timingObserver('launch_to_first_observed_bytes', firstBytes - acquisitionStarted)
+        timingObserver('observed_byte_activity_span', Math.max(0, live.lastBytesAt() - firstBytes))
+      }
+      timingObserver('child_acquisition_elapsed', performance.now() - acquisitionStarted)
+    }
     if (editing) {
       reserveEditingFinalization()
       if (timingObserver && !execution.editingSource) {
@@ -2412,7 +2509,7 @@ export async function executeDownloadJob(jobId, options = {}) {
     )
 
     // Wait until all progress and byte writes finish
-    await timeStage('progress_flush', () => progressWriteChain)
+    await timeStage('progress_flush', flushProgress)
 
     if (progressWriteError) {
       throw progressWriteError
@@ -2435,6 +2532,9 @@ export async function executeDownloadJob(jobId, options = {}) {
       if (!source || source.path.toLowerCase() !== finalFilePath.toLowerCase()) {
         throw new DownloadError(DOWNLOAD_ERROR_CODES.EDITING_PROFILE_UNAVAILABLE)
       }
+      // A verified job-owned acquisition remains available when a local probe or
+      // processing step fails. Explicit cancellation still owns forced cleanup.
+      editingSourceRetained = true
       const converted = await convertEditingSource(
         {
           source,
@@ -2446,7 +2546,6 @@ export async function executeDownloadJob(jobId, options = {}) {
         {
           probe: (file) => probeFinalMedia(file, true),
           preflight: async (sourceBytes) => {
-            editingSourceRetained = true
             const disk = await checkDownloadDiskSpace({
               downloadPath: execution.downloadPath,
               estimatedRequiredBytes: sourceBytes * 2
@@ -2456,10 +2555,17 @@ export async function executeDownloadJob(jobId, options = {}) {
           assertActive: checkEditingInterruption,
           onStage: reportEditingStage,
           onTiming: timingObserver,
+          reserveProcessing: (profile, onWaiting) => {
+            checkEditingInterruption()
+            return editingProcessingBudget.acquire(executionToken, {
+              ...profile, companion: activeDownloadProcesses.size > 1
+            }, startupEntry.processingAbort.signal, onWaiting)
+          },
           run: async (args, onProgress) => {
             const executablePath = await requireEditingExecutable(
               await resolveFFmpegPath(), DOWNLOAD_ERROR_CODES.FFMPEG_NOT_FOUND
             )
+            checkEditingInterruption()
             await runManagedMediaProcess(args, null, onProgress, {
               jobId, managedByJobExecutor: true, localConversion: true, executablePath
             })
@@ -2516,6 +2622,7 @@ export async function executeDownloadJob(jobId, options = {}) {
     let savedFile = null
     let completedJob = null
 
+    live.setStage('saving')
     if (editing) reportEditingStage('saving')
 
     while (completionAttempt < MAX_COMPLETION_RETRIES) {
@@ -2606,8 +2713,15 @@ export async function executeDownloadJob(jobId, options = {}) {
       file: savedFile
     }
   } catch (error) {
+    acceptingNativeProgress = false
     // Complete any pending progress database writes
-    await progressWriteChain
+    await flushProgress()
+    if (isTransientNetworkError(error)) {
+      const entry = activeDownloadProcesses.get(jobId)
+      if (entry?.cancelRequested) error = new DownloadCancelledError()
+      else if (entry?.pauseRequested) error = new DownloadPausedError()
+      else if (entry?.shutdownRequested) error = new DownloadInterruptedError()
+    }
 
     // Step 04.38 - Remove invalid orphan output file if verification failed
     if (verificationFailed && finalFilePath && execution?.downloadPath) {
@@ -2626,85 +2740,25 @@ export async function executeDownloadJob(jobId, options = {}) {
       try {
         try {
           scheduleDownloadedBytes(latestObservedBytes, true)
-          await progressWriteChain
+          await flushProgress()
         } catch {
           // ignore flush error
         }
 
         const DownloadJob = getDatabase().models.DownloadJob
-        const cleanPath =
-          execution?.downloadPath ||
-          (await resolveValidatedDownloadPath(getDatabase().models.AppSetting))
-
-        const latestJob = (await DownloadJob.findByPk(jobId)) || claimedJob
-        const currentBytes = Math.max(latestJob.downloaded_bytes || 0, latestObservedBytes || 0)
-        const currentProgress = latestJob.progress || 0
-
-        let hasValidPartial = false
-        let reconciledBytes = currentBytes
-        let partialInspectionError = null
-
-        if (cleanPath && (currentProgress > 0 || currentBytes > 0)) {
-          try {
-            const partialResult = await verifyJobPartialDownload(jobId, cleanPath, {
-              savedDownloadedBytes: currentBytes,
-              savedProgress: currentProgress
-            })
-            hasValidPartial = isPartialDownloadResumable(partialResult)
-            if (hasValidPartial && partialResult.reconciledBytes > 0) {
-              reconciledBytes = partialResult.reconciledBytes
-            }
-          } catch (partErr) {
-            hasValidPartial = false
-            partialInspectionError = partErr
-          }
-        } else if (currentProgress === 0 && currentBytes === 0) {
-          // Special case: If the download is at 0% and has no partial bytes, allow valid paused checkpoint at 0%
-          hasValidPartial = true
-          reconciledBytes = 0
-        }
-
+        const { disposition, reconciledBytes, fields } = await inspectRetainedAtBoundary()
         const currentEntry = activeDownloadProcesses.get(jobId)
-
-        if (!hasValidPartial && (currentProgress > 0 || currentBytes > 0)) {
-          console.warn(
-            `[download] Pause validation failed for job ${jobId}: partial checkpoint is missing or invalid.`
-          )
-          await DownloadJob.update(
-            {
-              status: 'failed',
-              error_message:
-                'Download pause failed: partial download checkpoint is missing or invalid'
-            },
-            {
-              where: { id: jobId }
-            }
-          )
-          if (currentEntry && typeof currentEntry.markPausePersisted === 'function') {
-            currentEntry.markPausePersisted(
-              false,
-              partialInspectionError || new Error('Invalid partial file')
-            )
-          }
-          throw new DownloadError(
-            DOWNLOAD_ERROR_CODES.OUTPUT_VERIFICATION_FAILED,
-            'Partial download verification failed during pause'
-          )
-        }
-
         const updatePayload = {
           status: 'paused',
-          error_message: null
+          error_message: disposition === 'preserve' ? 'Retained transfer data could not be verified. Existing partial files were preserved.' : null,
+          ...fields
         }
-        if (reconciledBytes > 0 || currentProgress === 0) {
-          updatePayload.downloaded_bytes = reconciledBytes
-        }
-
-        await DownloadJob.update(updatePayload, {
+        const [updated] = await DownloadJob.update(updatePayload, {
           where: {
-            id: jobId
+            id: jobId, status: 'downloading'
           }
         })
+        if (updated !== 1) throw new DownloadError(DOWNLOAD_ERROR_CODES.DATABASE_ERROR)
         clearJobRetryState(jobId)
         console.log(
           `[download] Job ${jobId} safely transitioned to 'paused' (verified bytes: ${reconciledBytes})`
@@ -2728,11 +2782,16 @@ export async function executeDownloadJob(jobId, options = {}) {
     // Step 09.G - Handle application shutdown interruption
     if (error instanceof DownloadInterruptedError) {
       try {
+        await startupEntry.flushForShutdown()
+        // Local processing retains the verified source for the existing Editing recovery path.
+        const transferFields = selectedForTransfer && activeDownloadProcesses.get(jobId)?.phase !== 'finalizing'
+          ? (await inspectRetainedAtBoundary()).fields : {}
         const DownloadJob = getDatabase().models.DownloadJob
         await DownloadJob.update(
           {
             status: 'queued',
-            error_message: null
+            error_message: null,
+            ...transferFields
           },
           {
             where: {
@@ -2761,68 +2820,17 @@ export async function executeDownloadJob(jobId, options = {}) {
       try {
         try {
           scheduleDownloadedBytes(latestObservedBytes, true)
-          await progressWriteChain
+          await flushProgress()
         } catch {
           // ignore flush error
         }
 
         const DownloadJob = getDatabase().models.DownloadJob
-        const cleanPath =
-          execution?.downloadPath ||
-          (await resolveValidatedDownloadPath(getDatabase().models.AppSetting))
-
-        const latestJob = (await DownloadJob.findByPk(jobId)) || claimedJob
-        const currentBytes = Math.max(latestJob.downloaded_bytes || 0, latestObservedBytes || 0)
-        const currentProgress = latestJob.progress || 0
-
-        let hasValidPartial = false
-        let reconciledBytes = 0
-        try {
-          const partialResult = await verifyJobPartialDownload(jobId, cleanPath, {
-            savedDownloadedBytes: currentBytes,
-            savedProgress: currentProgress
-          })
-          hasValidPartial = isPartialDownloadResumable(partialResult)
-          if (hasValidPartial) {
-            reconciledBytes = partialResult.reconciledBytes
-          }
-        } catch {
-          hasValidPartial = false
-        }
-
+        const { fields } = await inspectRetainedAtBoundary()
         const updatePayload = {
           status: 'interrupted',
-          error_message: 'Internet connection was lost. Waiting for network connection to resume...'
-        }
-
-        if (hasValidPartial) {
-          updatePayload.downloaded_bytes = reconciledBytes
-        } else {
-          let cleanupFailed = false
-          let cleanupErrorMsg = null
-          if (!cleanPath) {
-            cleanupFailed = true
-            cleanupErrorMsg = 'Unable to resolve valid download folder path'
-          } else {
-            try {
-              const cleanResult = await cleanupJobTemporaryFiles(jobId, cleanPath)
-              if (cleanResult && cleanResult.success === false) {
-                cleanupFailed = true
-                cleanupErrorMsg = cleanResult.error || 'Failed to cleanup temporary files'
-              }
-            } catch (cleanErr) {
-              cleanupFailed = true
-              cleanupErrorMsg = cleanErr.message
-            }
-          }
-
-          if (cleanupFailed) {
-            updatePayload.status = 'failed'
-            updatePayload.error_message = `Network interruption cleanup failed: ${cleanupErrorMsg}`
-          } else {
-            updatePayload.progress = 0
-            updatePayload.downloaded_bytes = 0
-          }
+          error_message: 'Internet connection was lost. Waiting for network connection to resume...',
+          ...fields
         }
 
         const [interruptedUpdatedCount] = await DownloadJob.update(updatePayload, {
@@ -2848,9 +2856,13 @@ export async function executeDownloadJob(jobId, options = {}) {
 
     // Step 09.F - Handle sources that do not support resume (HTTP 416 / Range Not Satisfiable)
     let activeError = error
+    const rangeProcess = activeDownloadProcesses.get(jobId)
 
     if (
       isResumeIncompatibilityError(error) &&
+      execution?.args &&
+      rangeProcess?.executionToken === executionToken &&
+      !rangeProcess.shutdownRequested &&
       !options?.isResumeRetry &&
       !startupEntry?.cancelRequested &&
       !startupEntry?.pauseRequested
@@ -2910,6 +2922,9 @@ export async function executeDownloadJob(jobId, options = {}) {
             status: 'queued',
             progress: 0,
             downloaded_bytes: 0,
+            total_bytes: null,
+            total_bytes_is_estimate: false,
+            transfer_checkpoint: null,
             error_message: null
           },
           {
@@ -2925,7 +2940,8 @@ export async function executeDownloadJob(jobId, options = {}) {
           !startupEntry?.cancelRequested &&
           !startupEntry?.pauseRequested
         ) {
-          return await executeDownloadJob(jobId, { isResumeRetry: true })
+          if (rangeProcess.shutdownRequested) return null
+          return { [RETRY_RANGE]: { args: execution.args, executable: execution.downloadExecutable } }
         }
       } catch (retryError) {
         if (
@@ -3081,7 +3097,7 @@ export async function executeDownloadJob(jobId, options = {}) {
       }
 
       // Keep the inspected source available for a same-mode retry of local processing.
-      if (editingSourceRetained) throw activeError
+      if (editingSourceRetained || preserveConflictingPartial) throw activeError
 
       // Safely clean up job-owned temporary workspace after failure
       try {
@@ -3125,6 +3141,7 @@ export async function executeDownloadJob(jobId, options = {}) {
       }
       activeDownloadProcesses.delete(jobId)
     }
+    executionSettled.resolve()
   }
 }
 
@@ -3292,7 +3309,9 @@ export async function updateDownloadJobDownloadedBytes(
   jobId,
   downloadedBytes,
   totalBytes = null,
-  totalBytesIsEstimate = false
+  totalBytesIsEstimate = false,
+  authoritativeTotal = false,
+  transferCheckpoint
 ) {
   // Validate incoming values
   if (!Number.isSafeInteger(jobId) || jobId <= 0) {
@@ -3308,10 +3327,14 @@ export async function updateDownloadJobDownloadedBytes(
   const updateFields = {
     downloaded_bytes: downloadedBytes
   }
+  if (transferCheckpoint !== undefined) updateFields.transfer_checkpoint = transferCheckpoint
 
   if (Number.isFinite(totalBytes) && totalBytes > 0) {
     updateFields.total_bytes = totalBytes
     updateFields.total_bytes_is_estimate = Boolean(totalBytesIsEstimate)
+  } else if (authoritativeTotal) {
+    updateFields.total_bytes = null
+    updateFields.total_bytes_is_estimate = false
   }
 
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -3334,6 +3357,13 @@ export async function updateDownloadJobDownloadedBytes(
             [Op.ne]: totalBytes
           }
         })
+        whereConditions.push({ total_bytes_is_estimate: { [Op.ne]: Boolean(totalBytesIsEstimate) } })
+      } else if (authoritativeTotal) {
+        whereConditions.push({ total_bytes: { [Op.ne]: null } })
+      }
+      if (transferCheckpoint === null) whereConditions.push({ transfer_checkpoint: { [Op.ne]: null } })
+      else if (transferCheckpoint !== undefined) {
+        whereConditions.push({ transfer_checkpoint: null }, { transfer_checkpoint: { [Op.ne]: transferCheckpoint } })
       }
 
       const [updatedCount] = await DownloadJob.update(updateFields, {
@@ -3382,7 +3412,7 @@ export function calculateOverallDownloadProgress(outputFormat, streamPercent) {
   return Math.round(overallPercent * 10) / 10
 }
 
-export function createMultiStreamProgressTracker() {
+export function createMultiStreamProgressTracker(onDownload) {
   // 1. Store each download stream separately
   const streams = new Map()
 
@@ -3400,7 +3430,7 @@ export function createMultiStreamProgressTracker() {
   return {
     consumeLine(line) {
       // 4. Validate input
-      if (typeof line !== 'string') {
+      if (typeof line !== 'string' || line.length > 64 * 1024) {
         return null
       }
 
@@ -3425,12 +3455,27 @@ export function createMultiStreamProgressTracker() {
           return null
         }
 
-        // Find previous progress for this stream
-        const previous = streams.get(data.filename)
+        const formatId = readProgressFormatId(line, downloadIndex)
+        onDownload?.(data, formatId)
+        // Keep the durable tracker bounded. Promote its provisional filename
+        // entry when the same file reports a format, without counting it twice.
+        const fileKey = 'file:' + data.filename
+        let streamKey = fileKey
+        let provisional
+        if (formatId) {
+          streamKey = 'format:' + formatId
+          provisional = streams.get(fileKey)
+          if (provisional) streams.delete(fileKey)
+        } else {
+          const matching = [...streams].filter(([, stream]) => stream.filename === data.filename)
+          if (matching.length === 1) streamKey = matching[0][0]
+        }
+        if (!streams.has(streamKey) && streams.size >= 2) return null
+        const previous = streams.get(streamKey) ?? provisional
 
         // Extract downloaded bytes
         const downloadedBytes =
-          Number.isFinite(data.downloaded_bytes) && data.downloaded_bytes >= 0
+          isByteCount(data.downloaded_bytes)
             ? data.downloaded_bytes
             : (previous?.downloadedBytes ?? 0)
 
@@ -3457,7 +3502,7 @@ export function createMultiStreamProgressTracker() {
         const percent = parseYtDlpProgressLine(line)
 
         // Update only this stream's information
-        streams.set(data.filename, {
+        streams.set(streamKey, {
           filename: data.filename,
           status: typeof data.status === 'string' ? data.status : (previous?.status ?? 'unknown'),
           downloadedBytes,

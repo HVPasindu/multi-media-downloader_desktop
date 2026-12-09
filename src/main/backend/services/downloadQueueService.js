@@ -14,16 +14,17 @@ import { resolveValidatedDownloadPath } from './downloadPathService.js'
 import {
   verifyJobPartialDownload,
   cleanupJobTemporaryFiles,
-  isPartialDownloadResumable
+  getPartialRecoveryDisposition
 } from './downloadCleanupService.js'
 import { withJobOperationLock } from './downloadJobOperationLock.js'
 import { canResumeEditingLocally } from './videoCompatibility/editingMedia.js'
 import { isEditingJob } from './videoCompatibility/videoDownloadMode.js'
+import { hasChangedTransferDestination, readTransferCheckpoint, reconcileTransferCheckpoint } from '../coreModules/liveProgress/transferContinuity.js'
 
 // Maximum number of download jobs running at once
 const MAX_CONCURRENT_DOWNLOADS = 2
 
-// FIFO list of waiting download job IDs
+// FIFO list of waiting download jobs and same-process timing origins
 const waitingJobIds = []
 
 // Prevent scheduling the same job ID more than once
@@ -68,13 +69,13 @@ function processDownloadQueue() {
     activeDownloadCount < MAX_CONCURRENT_DOWNLOADS &&
     waitingJobIds.length > 0
   ) {
-    const jobId = waitingJobIds.shift()
+    const { id: jobId, queuedAt, requestAt } = waitingJobIds.shift()
 
     // Reserve an execution slot immediately
     activeDownloadCount += 1
 
     void Promise.resolve()
-      .then(() => (overrideExecutor || executeDownloadJob)(jobId))
+      .then(() => overrideExecutor ? overrideExecutor(jobId) : executeDownloadJob(jobId, { queuedAt, requestAt }))
       .catch((error) => {
         if (error?.name === 'DownloadCancelledError') {
           console.log(`[queue] Download Job ${jobId} was cancelled`)
@@ -113,7 +114,7 @@ function processDownloadQueue() {
   }
 }
 
-export function enqueueDownloadJob(jobId) {
+export function enqueueDownloadJob(jobId, requestAt) {
   if (!Number.isSafeInteger(jobId) || jobId <= 0) {
     throw new Error('A valid Download Job ID is required')
   }
@@ -129,7 +130,7 @@ export function enqueueDownloadJob(jobId) {
   }
 
   scheduledJobIds.add(jobId)
-  waitingJobIds.push(jobId)
+  waitingJobIds.push({ id: jobId, queuedAt: performance.now(), requestAt })
 
   // Start available jobs without blocking the caller
   processDownloadQueue()
@@ -206,7 +207,7 @@ export async function cancelDownloadJob(jobId) {
         }
       }
 
-      const queueIndex = waitingJobIds.indexOf(jobId)
+      const queueIndex = waitingJobIds.findIndex(({ id }) => id === jobId)
       if (queueIndex !== -1) {
         waitingJobIds.splice(queueIndex, 1)
       }
@@ -264,7 +265,7 @@ export async function cancelDownloadJob(jobId) {
         }
       }
 
-      const queueIndex = waitingJobIds.indexOf(jobId)
+      const queueIndex = waitingJobIds.findIndex(({ id }) => id === jobId)
       if (queueIndex !== -1) {
         waitingJobIds.splice(queueIndex, 1)
       }
@@ -321,7 +322,7 @@ export async function cancelDownloadJob(jobId) {
           message: cleanErr.message || 'Temporary file cleanup failed'
         }
       }
-      const queueIndex = waitingJobIds.indexOf(jobId)
+      const queueIndex = waitingJobIds.findIndex(({ id }) => id === jobId)
 
       if (queueIndex !== -1) {
         // Remove from the in-memory waiting list immediately
@@ -355,7 +356,7 @@ export async function cancelDownloadJob(jobId) {
         }
 
         // If guarded update failed (race with job execution starting), restore position
-        waitingJobIds.splice(queueIndex, 0, jobId)
+        waitingJobIds.splice(queueIndex, 0, { id: jobId, queuedAt: performance.now() })
       }
 
       // Re-check status in database in case it transitioned to 'downloading'
@@ -507,7 +508,7 @@ export async function pauseDownloadJob(jobId) {
     // 3. Handle Interrupted Job (manual pause prevents auto-resume on network restore)
     if (job.status === 'interrupted') {
       clearJobRetryState(jobId)
-      const queueIndex = waitingJobIds.indexOf(jobId)
+      const queueIndex = waitingJobIds.findIndex(({ id }) => id === jobId)
       if (queueIndex !== -1) {
         waitingJobIds.splice(queueIndex, 1)
       }
@@ -537,7 +538,7 @@ export async function pauseDownloadJob(jobId) {
 
     // 4. Handle Queued Job
     if (job.status === 'queued') {
-      const queueIndex = waitingJobIds.indexOf(jobId)
+      const queueIndex = waitingJobIds.findIndex(({ id }) => id === jobId)
 
       if (queueIndex !== -1) {
         waitingJobIds.splice(queueIndex, 1)
@@ -567,7 +568,7 @@ export async function pauseDownloadJob(jobId) {
         }
 
         // If update failed (race with job execution starting), restore position
-        waitingJobIds.splice(queueIndex, 0, jobId)
+        waitingJobIds.splice(queueIndex, 0, { id: jobId, queuedAt: performance.now() })
       }
 
       // Re-check status in database in case it transitioned to 'downloading'
@@ -743,29 +744,9 @@ export async function resumeDownloadJob(jobId, options = {}) {
         ? options.isOnline
         : await checkNetworkConnectivity({ timeoutMs: 2500 }))
 
-    if (!isOnline) {
-      // If offline, transition to interrupted and schedule network recovery without fake downloading state
-      await DownloadJob.update(
-        {
-          status: 'interrupted',
-          error_message: 'Internet connection was lost. Waiting for network connection to resume...'
-        },
-        {
-          where: { id: jobId, status: 'paused' }
-        }
-      )
-      scheduleJobRetry(jobId)
-
-      return {
-        outcome: 'interrupted',
-        status: 'interrupted',
-        message:
-          'Internet connection is unavailable. Job marked as interrupted and will resume once connection is restored.'
-      }
-    }
-
-    // Validate saved partial checkpoint if job has progress (Fix 04)
+    // Even a zero-byte hold can have unqualified local data from an early interruption.
     let reconciledBytes = job.downloaded_bytes || 0
+    let transfer_checkpoint
     let downloadPath = null
     try {
       downloadPath = await resolveValidatedDownloadPath(AppSetting)
@@ -773,30 +754,32 @@ export async function resumeDownloadJob(jobId, options = {}) {
       downloadPath = null
     }
 
-    if (job.downloaded_bytes > 0 || job.progress > 0) {
-      if (!downloadPath) {
+    const savedBytes = Math.max(job.downloaded_bytes || 0, readTransferCheckpoint(job)?.bytes ?? 0)
+    if (!localEditingWork) {
+      if (!downloadPath || hasChangedTransferDestination(job, downloadPath)) {
         return {
           outcome: 'checkpoint_invalid',
           status: 'paused',
-          message: 'Cannot resume: download folder path cannot be resolved'
+          message: 'Cannot resume: the retained download folder is unavailable or has changed'
         }
       }
 
-      let isResumable = false
+      let partialResult
       try {
-        const partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
-          savedDownloadedBytes: job.downloaded_bytes,
+        partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
+          transferJob: job,
+          savedDownloadedBytes: savedBytes,
           savedProgress: job.progress
         })
-        isResumable = isPartialDownloadResumable(partialResult)
-        if (isResumable && partialResult.reconciledBytes > 0) {
-          reconciledBytes = partialResult.reconciledBytes
-        }
       } catch {
-        isResumable = false
+        // An unavailable inspection cannot authorize reuse.
       }
 
-      if (!isResumable) {
+      const disposition = getPartialRecoveryDisposition(partialResult)
+      if (disposition === 'reusable') {
+        reconciledBytes = partialResult.reconciledBytes
+        transfer_checkpoint = reconcileTransferCheckpoint(job, downloadPath, partialResult)
+      } else if (disposition !== 'missing' || savedBytes > 0 || job.progress > 0) {
         console.warn(
           `[queue] Resume rejected for job ${jobId}: partial checkpoint is missing or invalid`
         )
@@ -810,12 +793,13 @@ export async function resumeDownloadJob(jobId, options = {}) {
 
     // Transition job status to 'queued'
     const updatePayload = {
-      status: 'queued',
-      error_message: null
+      status: isOnline ? 'queued' : 'interrupted',
+      error_message: isOnline ? null : 'Internet connection is unavailable. Waiting for network connection to resume...'
     }
     if (reconciledBytes > 0) {
       updatePayload.downloaded_bytes = reconciledBytes
     }
+    if (transfer_checkpoint !== undefined) updatePayload.transfer_checkpoint = transfer_checkpoint
 
     const [updatedCount] = await DownloadJob.update(updatePayload, {
       where: {
@@ -830,6 +814,15 @@ export async function resumeDownloadJob(jobId, options = {}) {
         outcome: 'conflict',
         status: currentJob?.status ?? 'conflict',
         message: 'Download job status changed before resume could complete'
+      }
+    }
+
+    if (!isOnline) {
+      scheduleJobRetry(jobId)
+      return {
+        outcome: 'interrupted',
+        status: 'interrupted',
+        message: 'Internet connection is unavailable. The job will resume once connection is restored.'
       }
     }
 
@@ -853,7 +846,7 @@ export function getQueueStatus() {
     activeJobs: activeDownloadCount,
     waitingCount: waitingJobIds.length,
     waitingJobs: waitingJobIds.length,
-    waitingJobIds: [...waitingJobIds],
+    waitingJobIds: waitingJobIds.map(({ id }) => id),
     scheduledJobIds: [...scheduledJobIds]
   }
 }

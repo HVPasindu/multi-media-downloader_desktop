@@ -1,4 +1,6 @@
 import { DownloadError, DOWNLOAD_ERROR_CODES } from '../downloadErrorService.js'
+import { describeTransfer } from '../../coreModules/downloadOptimization/transferPolicy.js'
+import { summarizeTransferSize } from '../../coreModules/downloadOptimization/transferSize.js'
 
 const SAFE_FORMAT_ID = /^[a-z0-9][a-z0-9_-]{0,79}$/i
 const VIDEO = new Set(['h264', 'hevc', 'av1', 'vp9', 'vp8'])
@@ -41,7 +43,7 @@ export function normalizeCodec(value) {
   return 'unknown'
 }
 
-function findEditingFormat(formats, quality) {
+function findEditingFormat(formats, quality, includeTransfer = false) {
   const sources = formats?.[EDITING_SOURCES] ?? formats
   const videos = Array.isArray(sources?.mp4Formats) ? sources.mp4Formats : []
   const audio = Array.isArray(sources?.audioFormats) ? sources.audioFormats : []
@@ -76,9 +78,8 @@ function findEditingFormat(formats, quality) {
       if (best && (score > best.score || (score === best.score && best.combined && !combined))) {
         continue
       }
-      const totalBytes = video.fileSize + (combined ? 0 : track.fileSize)
-      const sourceBytes = safeBytes(video.fileSize) && (combined || safeBytes(track.fileSize)) &&
-        safeBytes(totalBytes) ? totalBytes : null
+      const transfer = describeTransfer({ video, audio: combined ? null : track })
+      const { sourceBytes, sourceBytesIsEstimate = null } = summarizeTransferSize(transfer.streams)
       // Transfer estimates are informative. Preserve the existing declared-size disk hint.
       const requiredBytes = (diskSizeHint(video) + (combined ? 0 : diskSizeHint(track))) *
         (combined ? 3 : 4)
@@ -103,9 +104,10 @@ function findEditingFormat(formats, quality) {
         requiresInspection: true,
         provisional,
         sourceBytes,
-        sourceBytesIsEstimate: sourceBytes === null ? null : Boolean(video.isApproximate || track.isApproximate),
+        sourceBytesIsEstimate,
         estimatedRequiredBytes: safeBytes(requiredBytes) ? requiredBytes : null,
-        score
+        score,
+        ...(includeTransfer ? { transfer } : {})
       }
     }
   }
@@ -128,7 +130,7 @@ export function addEditingAvailability(formats, sources) {
 }
 
 export function selectEditingFormat(formats, quality, { partialExtraction = false } = {}) {
-  const plan = findEditingFormat(formats, quality)
+  const plan = findEditingFormat(formats, quality, true)
   if (!plan) {
     throw new DownloadError(
       DOWNLOAD_ERROR_CODES.FORMAT_UNAVAILABLE,
@@ -140,6 +142,7 @@ export function selectEditingFormat(formats, quality, { partialExtraction = fals
   const exactId = (id) => /^\d+$/.test(id) ? id : 'all[format_id=' + id + ']'
   return {
     ...plan,
+    transfer: { ...plan.transfer, fragmentCandidate: false },
     selector: plan.combined
       ? exactId(plan.videoFormatId)
       : exactId(plan.videoFormatId) + '+' + exactId(plan.audioFormatId),

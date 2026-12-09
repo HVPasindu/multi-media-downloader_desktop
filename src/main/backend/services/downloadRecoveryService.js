@@ -2,13 +2,14 @@ import { Op } from 'sequelize'
 import { getDatabase } from '../config/database.js'
 import { resolveValidatedDownloadPath } from './downloadPathService.js'
 import {
-  cleanupJobTemporaryFiles,
+  getPartialRecoveryDisposition,
   verifyJobPartialDownload,
   isPartialDownloadResumable
 } from './downloadCleanupService.js'
 import { enqueueDownloadJob, getQueueStatus } from './downloadQueueService.js'
 import { checkNetworkConnectivity } from './networkRecoveryService.js'
 import { canResumeEditingLocally } from './videoCompatibility/editingMedia.js'
+import { hasChangedTransferDestination, readTransferCheckpoint, reconcileTransferCheckpoint, withholdTransferCheckpoint } from '../coreModules/liveProgress/transferContinuity.js'
 
 // In-memory set to guarantee strict idempotency within the session
 const sessionRecoveredJobIds = new Set()
@@ -64,9 +65,10 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
   const incompleteJobs = await sequelize.transaction(async (transaction) => {
     return await DownloadJob.findAll({
       where: {
-        status: {
-          [Op.in]: ['downloading', 'interrupted', 'queued']
-        }
+        [Op.or]: [
+          { status: { [Op.in]: ['downloading', 'interrupted', 'queued'] } },
+          { status: 'paused', transfer_checkpoint: { [Op.ne]: null } }
+        ]
       },
       order: [
         ['createdAt', 'ASC'],
@@ -90,6 +92,23 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
     }
 
     sessionRecoveredJobIds.add(job.id)
+    if (job.status === 'paused') {
+      const partial = downloadPath && !hasChangedTransferDestination(job, downloadPath) &&
+        await verifyJobPartialDownload(job.id, downloadPath, {
+          transferJob: job,
+          savedDownloadedBytes: Math.max(job.downloaded_bytes || 0, readTransferCheckpoint(job)?.bytes ?? 0), savedProgress: job.progress
+        }).catch(() => null)
+      const transfer_checkpoint = reconcileTransferCheckpoint(job, downloadPath, partial)
+      await job.update(isPartialDownloadResumable(partial)
+        ? { transfer_checkpoint, downloaded_bytes: partial.reconciledBytes }
+        : { transfer_checkpoint: withholdTransferCheckpoint(job), downloaded_bytes: 0,
+            total_bytes: null, total_bytes_is_estimate: false })
+      continue
+    }
+    if (downloadPath && hasChangedTransferDestination(job, downloadPath)) {
+      await job.update({ status: 'failed', error_message: 'The download destination changed. Existing partial files were preserved.' })
+      continue
+    }
 
     // Retain complete local editing sources without recalculating transferred bytes.
     // Execution probes the source before using it.
@@ -125,11 +144,13 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
 
       let hasValidPartial = false
       let reconciledBytes = 0
+      let partialResult
 
       if (downloadPath) {
         try {
-          const partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
-            savedDownloadedBytes: job.downloaded_bytes,
+          partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
+            transferJob: job,
+            savedDownloadedBytes: Math.max(job.downloaded_bytes || 0, readTransferCheckpoint(job)?.bytes ?? 0),
             savedProgress: job.progress
           })
           hasValidPartial = isPartialDownloadResumable(partialResult)
@@ -147,30 +168,15 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
       }
       if (hasValidPartial) {
         updatePayload.downloaded_bytes = reconciledBytes
+        updatePayload.transfer_checkpoint = reconcileTransferCheckpoint(job, downloadPath, partialResult)
       } else {
-        let cleanupFailed = false
-        let cleanupErrorMsg = null
-        if (downloadPath) {
-          try {
-            const cleanResult = await cleanupJobTemporaryFiles(job.id, downloadPath)
-            if (cleanResult && cleanResult.success === false) {
-              cleanupFailed = true
-              cleanupErrorMsg = cleanResult.error || 'Failed to cleanup temporary files'
-            }
-          } catch (cleanErr) {
-            cleanupFailed = true
-            cleanupErrorMsg = cleanErr.message
-          }
-        }
-        if (cleanupFailed) {
-          await job.update({
-            status: 'failed',
-            error_message: `Recovery cleanup failed: ${cleanupErrorMsg}`
-          })
-          continue
-        }
+        // Offline startup can withhold unverified counts without touching
+        // artifacts. The existing online recovery path handles unusable data.
         updatePayload.progress = 0
         updatePayload.downloaded_bytes = 0
+        updatePayload.total_bytes = null
+        updatePayload.total_bytes_is_estimate = false
+        updatePayload.transfer_checkpoint = withholdTransferCheckpoint(job)
       }
 
       const originalStatus = job.status
@@ -185,7 +191,8 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
     }
 
     // Online recovery flow:
-    if (job.status === 'downloading' || job.status === 'interrupted') {
+    if (job.status === 'downloading' || job.status === 'interrupted' ||
+        (job.status === 'queued' && (job.downloaded_bytes > 0 || job.progress > 0 || readTransferCheckpoint(job)))) {
       if (!downloadPath) {
         await job.update({
           status: 'failed',
@@ -199,11 +206,13 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
 
       let hasValidPartial = false
       let reconciledBytes = 0
+      let partialResult
 
       if (downloadPath) {
         try {
-          const partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
-            savedDownloadedBytes: job.downloaded_bytes,
+          partialResult = await verifyJobPartialDownload(job.id, downloadPath, {
+            transferJob: job,
+            savedDownloadedBytes: Math.max(job.downloaded_bytes || 0, readTransferCheckpoint(job)?.bytes ?? 0),
             savedProgress: job.progress
           })
           hasValidPartial = isPartialDownloadResumable(partialResult)
@@ -220,43 +229,28 @@ export async function recoverInterruptedDownloadJobs(options = {}) {
         await job.update({
           status: 'queued',
           downloaded_bytes: reconciledBytes,
+          transfer_checkpoint: reconcileTransferCheckpoint(job, downloadPath, partialResult),
           error_message: null
         })
         console.log(
           `[recovery] Resumable job ${job.id} preserved (progress: ${job.progress}%, bytes: ${reconciledBytes})`
         )
       } else {
-        // No valid partial download: safely clean unusable fragments and restart from 0 with same Job ID
-        let cleanupFailed = false
-        let cleanupErrorMsg = null
-        if (downloadPath) {
-          try {
-            const cleanResult = await cleanupJobTemporaryFiles(job.id, downloadPath)
-            if (cleanResult && cleanResult.success === false) {
-              cleanupFailed = true
-              cleanupErrorMsg = cleanResult.error || 'Failed to cleanup temporary files'
-            }
-          } catch (cleanErr) {
-            cleanupFailed = true
-            cleanupErrorMsg = cleanErr.message
-          }
-        }
-
-        if (cleanupFailed) {
+        if (getPartialRecoveryDisposition(partialResult) === 'preserve') {
           await job.update({
-            status: 'failed',
-            error_message: `Recovery cleanup failed: ${cleanupErrorMsg}`
+            status: 'failed', error_message: 'Retained transfer data could not be verified. Existing partial files were preserved.',
+            progress: 0, downloaded_bytes: 0, total_bytes: null, total_bytes_is_estimate: false,
+            transfer_checkpoint: withholdTransferCheckpoint(job)
           })
-          console.warn(
-            `[recovery] Job ${job.id} cleanup failed: ${cleanupErrorMsg}. Marked as failed.`
-          )
           continue
         }
-
         await job.update({
           status: 'queued',
           progress: 0,
           downloaded_bytes: 0,
+          total_bytes: null,
+          total_bytes_is_estimate: false,
+          transfer_checkpoint: null,
           error_message: null
         })
         console.log(`[recovery] Unverified job ${job.id} reset to zero for fresh restart`)

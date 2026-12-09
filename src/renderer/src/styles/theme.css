@@ -167,6 +167,38 @@ body,
   box-shadow: 0 0 20px rgba(var(--theme-primary-rgb), 0.35);
 }
 
+/* Chromium meters need explicit track and value styles to use the active palette. */
+.download-progress-bar {
+  appearance: none;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: var(--app-surface-deep);
+}
+
+.download-progress-bar::-webkit-progress-bar {
+  background: var(--app-surface-deep);
+  box-shadow: inset 0 0 0 1px var(--app-border);
+}
+
+.download-progress-bar::-webkit-progress-value {
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--theme-primary), var(--theme-secondary-accent));
+}
+
+.download-progress-bar:indeterminate::-webkit-progress-bar {
+  background: repeating-linear-gradient(
+    135deg,
+    var(--app-surface-deep) 0 4px,
+    var(--theme-secondary-accent) 4px 6px
+  );
+}
+
+@media (forced-colors: active) {
+  .download-progress-bar {
+    appearance: auto;
+  }
+}
+
 .theme-accent-glow-sm {
   box-shadow: 0 0 12px rgba(var(--theme-primary-rgb), 0.3);
 }

@@ -1,26 +1,15 @@
+import { createEquivalentSizeEvidence, resolveSourceSize, SOURCE_SIZE } from '../../coreModules/downloadOptimization/transferSize.js'
+
 const AUDIO_EXTENSIONS = new Set(['aac', 'm4a', 'mp3', 'opus'])
 
 const lower = (value) => typeof value === 'string' ? value.trim().toLowerCase() : ''
 const positive = (value) => Number.isFinite(value) && value > 0
 const codecMissing = (value) => ['', 'unknown', 'unspecified'].includes(lower(value))
 
-const safeBytes = (value) => Number.isSafeInteger(value) && value > 0
-const bounded = (value) => positive(value) && value <= Number.MAX_SAFE_INTEGER ? value : null
-
-function rateForStream(format, role, urlBitrate) {
-  const total = bounded(format.tbr)
-  const video = bounded(format.vbr)
-  const audio = bounded(format.abr)
-  if (role === 'video') return video ?? total ?? urlBitrate
-  if (role === 'audio') return audio ?? total ?? urlBitrate
-  return total ?? (video && audio ? bounded(video + audio) : null) ?? urlBitrate
-}
-
 export function normalizeEditingSources(formats, formatIdCounts, readSizeEvidence = () => ({})) {
   const mp4Formats = []
   const audioFormats = []
-  const equivalent = new Map()
-  const missing = []
+  const equivalent = createEquivalentSizeEvidence()
   for (const format of formats) {
     if (format.has_drm) continue
     const id = format.format_id
@@ -32,32 +21,14 @@ export function normalizeEditingSources(formats, formatIdCounts, readSizeEvidenc
     const height = Number.isSafeInteger(format.height) ? format.height : Number(dimensions?.[2])
     const width = Number.isSafeInteger(format.width) ? format.width : Number(dimensions?.[1])
     const addSize = (source, role) => {
-      const { duration, urlBitrate } = readSizeEvidence(format, role)
-      const seconds = bounded(duration)
-      const bitrate = rateForStream(format, role, bounded(urlBitrate))
-      const exact = safeBytes(format.filesize) ? format.filesize : null
-      const approximate = safeBytes(format.filesize_approx) ? format.filesize_approx : null
-      const calculated = seconds && bitrate ? Math.round(seconds * bitrate * 125) : null
+      const evidence = readSizeEvidence(format, role)
+      const size = resolveSourceSize(format, role, evidence)
       source.formatId = id
       source.formatIdAmbiguous = formatIdCounts.get(id) > 1
-      source.declaredSize = exact ?? approximate
-      source.fileSize = source.declaredSize ?? (safeBytes(calculated) ? calculated : null)
-      source.isApproximate = source.fileSize !== null && exact === null
-
-      // Only identical direct resources with corroborating metadata can share size evidence.
-      // Keep resource URLs inside this function and exclude ranged or externally configured formats.
-      const protocol = lower(format.protocol)
-      if (!['http', 'https'].includes(protocol) || !/^https?:\/\//i.test(format.url ?? '') ||
-          format.fragments || format.http_headers || !seconds || codecMissing(videoCodec) ||
-          codecMissing(audioCodec) || (role !== 'audio' && (!positive(width) || !positive(height)))) return
-      const key = JSON.stringify([format.url, protocol, role, extension, role === 'audio' ? null : width,
-        role === 'audio' ? null : height, seconds, videoCodec, audioCodec])
-      if (source.declaredSize) {
-        const previous = equivalent.get(key)
-        equivalent.set(key, previous === undefined || previous === source.declaredSize ? source.declaredSize : null)
-      } else if (source.fileSize === null) {
-        missing.push([source, key])
-      }
+      source.protocol = lower(format.protocol) || null
+      source.declaredSize = size.declaredSize
+      source[SOURCE_SIZE] = size
+      equivalent.record(format, role, { width, height }, evidence, size)
     }
 
     // A container can support an independently established audio role without proving its codec.
@@ -94,12 +65,6 @@ export function normalizeEditingSources(formats, formatIdCounts, readSizeEvidenc
     addSize(source, hasAudio ? 'combined' : 'video')
     mp4Formats.push(source)
   }
-  for (const [source, key] of missing) {
-    const bytes = equivalent.get(key)
-    if (bytes) {
-      source.fileSize = bytes
-      source.isApproximate = true
-    }
-  }
+  equivalent.resolve()
   return { mp4Formats, audioFormats }
 }

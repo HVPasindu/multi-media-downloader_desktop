@@ -1,5 +1,9 @@
 import { apiRequest } from './api'
 
+export function getActiveDownloadProgress() {
+  return apiRequest({ path: '/api/downloads/progress', method: 'GET' })
+}
+
 /**
  * Downloads Management API Service
  * Thin, modular client functions communicating strictly through the secure
